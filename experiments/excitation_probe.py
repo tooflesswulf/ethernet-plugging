@@ -329,7 +329,7 @@ class ExcitationProbe(Teleoperation):
         self.sessions = []                  # records of finished sessions
         self._last_dpad = (False, False)
         self._saved = None                  # (feedforward, wrench clamp) to restore after a session
-        super().__init__(args)
+        super().__init__(args, record_images=args.images)
 
     def args2metadata(self, args):
         meta = super().args2metadata(args)
@@ -438,6 +438,8 @@ def main():
     parser.add_argument('--autounplug', action=argparse.BooleanOptionalAction, default=False,
                         help='unplug when the network comes up, as teleoperation.py does')
     parser.add_argument('--note', type=str, default='', help='A text note about this episode')
+    parser.add_argument('--images', action=argparse.BooleanOptionalAction, default=False,
+                        help='record camera frames (rawdata.h5 camera_obs and images/*.png)')
     g = parser.add_argument_group('trials')
     g.add_argument('--trials', type=int, default=8, help='trials per session')
     g.add_argument('--nominal', action=argparse.BooleanOptionalAction, default=True,

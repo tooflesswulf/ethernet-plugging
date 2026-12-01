@@ -129,7 +129,7 @@ class Teleoperation(robot_execution.RobotExecution):
               f"v {s['v_mm_s']:4.1f} mm/s (max {s['v_max_mm_s']:4.1f})  at vmax {s['vsat_pct']:3.0f}%  ff {s['ff_min']:.2f} | "
               f"{s['state']}  net {int(net)}")
 
-    def __init__(self, args):
+    def __init__(self, args, record_images=True):
         control_freq = 100
         home_pose = URPose(-0.147, 0.612, 0.184, 2.44, 2.44, 0.633)  # low-position (cable easy to see)
 
@@ -139,7 +139,7 @@ class Teleoperation(robot_execution.RobotExecution):
                          gforce=GRIP_FORCE_N, gwidth=GRIP_WIDTH_MM,
                          gspeed=GRIP_SPEED_MMPS, gpullback=GRIP_PULLBACK_MM,
                          env_metadata=metadata, show_image=True,
-                         path=data_path)
+                         path=data_path, record_images=record_images)
 
 
 if __name__ == "__main__":

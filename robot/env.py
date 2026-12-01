@@ -88,6 +88,7 @@ class Env:
         dataset_path=None,
         save_interval=0.1,
         save_eps=1e-3,
+        record_images=True,  # False: camera still feeds get_obs(), but no frames/PNGs are saved
         gwidth=20,
         gforce=40,
         gspeed=50,
@@ -220,6 +221,7 @@ class Env:
         self.speedl_log: list[SpeedLCmd] = []
         self.network_log: list[tuple[float, bool]] = []   # (time, link up) at every network poll
         self.save_eps = save_eps
+        self.record_images = record_images
         self.image_idx = 0
         self.metadata = metadata
         self.camera = None               # opened by reset()
@@ -301,10 +303,11 @@ class Env:
             ix = episode_index(self.dataset_path, prefix=prefix)
             self.epi_path = pathlib.Path(self.dataset_path) / f'{prefix}{ix:06d}'
             self.epi_path.mkdir(parents=True, exist_ok=True)
-            os.makedirs(self.epi_path / 'images', exist_ok=True)
-            # Unbuffered: each frame is one write(), which releases the GIL (an h5py write
-            # would hold it and could stall the 500 Hz control loop on a slow disk).
-            self._cam_file = open(self.epi_path / 'camera_bgr.raw', 'wb', buffering=0)
+            if self.record_images:
+                os.makedirs(self.epi_path / 'images', exist_ok=True)
+                # Unbuffered: each frame is one write(), which releases the GIL (an h5py write
+                # would hold it and could stall the 500 Hz control loop on a slow disk).
+                self._cam_file = open(self.epi_path / 'camera_bgr.raw', 'wb', buffering=0)
 
         self.stop_flag = False
         self.threads = [
@@ -953,8 +956,9 @@ class Env:
             #     continue
             # last_pose = cur_pose
 
-            im_path = pathlib.Path(image_path) / f'{image_idx:06d}.png'
-            cv2.imwrite(im_path, obs['image'])
+            if self.record_images:
+                im_path = pathlib.Path(image_path) / f'{image_idx:06d}.png'
+                cv2.imwrite(im_path, obs['image'])
             time_list.append(time.time() - tinit)
             pose_list.append(obs['state']['actual_pose'])
             force_list.append(obs['state']['actual_force'])
@@ -1061,6 +1065,7 @@ class Env:
 
             c = f.create_group('config')
             c.attrs['fdcc_toml'] = self.fdcc_toml
+            c.attrs['record_images'] = self.record_images   # False: no camera_obs group
             c.create_dataset('tcp_offset', data=self.tcp_offset)
             c.create_dataset('payload_kg', data=self.recv.getPayload())
             for key, value in (('servo_frequency', self.servo_frequency),

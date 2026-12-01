@@ -14,7 +14,8 @@ class RobotExecution:
                  gspeed=50,
                  gpullback=5,
                  env_metadata={},
-                 show_image=True
+                 show_image=True,
+                 record_images=True
                  ):
         fps = 20
         self.control_freq = control_freq
@@ -34,6 +35,7 @@ class RobotExecution:
             gwidth=gwidth,
             gspeed=gspeed,
             gpullback=gpullback,
+            record_images=record_images,
             metadata=env_metadata
         )
 
