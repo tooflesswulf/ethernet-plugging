@@ -447,8 +447,9 @@ def main():
     g.add_argument('--k_lin', type=float, nargs=2, default=[100., 3000.], help='K range [N/m], log-uniform')
     g.add_argument('--k_rot', type=float, nargs=2, default=[3., 100.], help='K range [Nm/rad], log-uniform')
     g.add_argument('--iso_frac', type=float, default=0.3, help='fraction of trials with K equal on each half')
-    g.add_argument('--zeta', type=float, nargs='+', default=[1.0],
-                   help='damping ratios to draw from (D = 2 zeta sqrt(M K)); 1 = critical in free space')
+    g.add_argument('--zeta', type=float, nargs='+', default=[1.0, 2.0, 4.0, 8.0],
+                   help='damping ratios to draw from (D = 2 zeta sqrt(M K)); 1 = critical in free space. '
+                        'fdcc.toml is ~7.5 linear, ~4 rotational')
     g.add_argument('--axes', nargs='+', default=list(AXES), choices=AXES, help='TCP axes allowed to move')
     g = parser.add_argument_group('excitation')
     g.add_argument('--amp_lin', type=float, default=0.02, help='max offset [m]')
