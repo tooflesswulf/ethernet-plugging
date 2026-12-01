@@ -20,6 +20,13 @@ A session is --trials trials. Each trial, around the anchor and on TCP axes:
              velocity spectrum), tapered, scaled to the position and velocity limits
     hold     the bias, still (steady-state force vs offset)
     ramp out min-jerk back to the anchor
+With probability --drift_frac a trial also drifts: a min-jerk translation of --drift_dist
+along a random direction of --drift_axes, over the excitation (stretched to fit
+--drift_speed), on top of the wiggle and held through the hold. The probes otherwise never
+travel, so this is the transport data. The drift is geometric, not force-budgeted: it
+freezes where it is once filtered |F| rises --drift_guard over its value at the start of
+the excitation (a guarded move; probe.json logs where, as a free contact-event label), and
+ramps out from there.
 The first trial of a session is the fdcc.toml gains (the demos' controller), unless
 --no-nominal. Amplitudes shrink with stiffness so |K * offset| stays within --budget:
 in contact the wiggle explores force, not geometry.
@@ -121,7 +128,18 @@ class Trial:
         bias_max = np.minimum(np.r_[[cfg.bias_lin] * 3, [cfg.bias_rot] * 3], 0.5 * amp)
         self.bias = np.zeros(6)
         self.amp = np.zeros(6)
-        n_ex = int(cfg.excite_s * FS)
+
+        # slow drift: min-jerk translation along a random TCP direction, on top of the wiggle.
+        # Geometric, not force-budgeted: tick() freezes it when |F| rises by drift_guard
+        self.drift = np.zeros(6)
+        self.drift_s = 0.0
+        drift_axes = [AXES.index(a) for a in cfg.drift_axes]
+        if drift_axes and r.random() < cfg.drift_frac:
+            u = np.zeros(6)
+            u[drift_axes] = r.normal(size=len(drift_axes))
+            self.drift = u / np.linalg.norm(u) * r.uniform(*cfg.drift_dist)
+            self.drift_s = float(np.linalg.norm(self.drift) / r.uniform(*cfg.drift_speed))
+        n_ex = int(max(cfg.excite_s, self.drift_s) * FS)
         sig = np.zeros((n_ex, 6))
         self.freqs = {}
         for i in self.active:
@@ -136,24 +154,45 @@ class Trial:
 
         n = lambda s: max(int(s * FS), 1)
         zero = np.zeros(6)
+        # min-jerk peaks at 1.875x its mean speed: stretch the way back to keep under vmax
+        n_out = n(max(cfg.ramp_s, 1.875 * np.linalg.norm(self.drift[:3]) / cfg.vmax[0]))
         parts = [('settle', np.zeros((n(cfg.settle_s), 6))),
                  ('ramp_in', min_jerk_path(zero, self.bias, n(cfg.ramp_s))),
                  ('excite', self.bias[None] + sig),
                  ('hold', np.repeat(self.bias[None], n(cfg.hold_s), 0)),
-                 ('ramp_out', min_jerk_path(self.bias, zero, n(cfg.ramp_s))),
+                 ('ramp_out', min_jerk_path(self.bias, zero, n_out)),
                  ('rest', np.zeros((n(cfg.rest_s), 6)))]
         self.offsets = np.concatenate([p for _, p in parts])
         self.phase_start = dict(zip([name for name, _ in parts], np.cumsum([0] + [len(p) for _, p in parts[:-1]])))
+
+        # drift progress w in [0, 1] per tick: rises over drift_s from the start of the
+        # excitation, 1 through the hold, min-jerk back to 0 with the ramp out
+        n_dr = n(self.drift_s) if self.drift_s > 0 else 0
+        self.w = np.concatenate([np.zeros(n(cfg.settle_s) + n(cfg.ramp_s)),
+                                 [min_jerk(i / max(n_dr - 1, 1)) for i in range(n_ex)] if n_dr else np.ones(n_ex),
+                                 np.ones(n(cfg.hold_s)),
+                                 [1 - min_jerk(i / max(n_out - 1, 1)) for i in range(n_out)],
+                                 np.zeros(n(cfg.rest_s))])
+        self.guard = None           # (tick, w) where the drift froze; None = ran to the end
         self.times = {}             # env-clock time each phase started (filled while running)
         self.K_applied = None
         self.aborted = None
+
+    def offset(self, i):
+        """Offset at tick i: the wiggle plus the drift, held at the guard's w once it trips."""
+        w = self.w[i]
+        if self.guard is not None:
+            w = w * self.guard[1] if i >= self.phase_start['ramp_out'] else min(w, self.guard[1])
+        return self.offsets[i] + w * self.drift
 
     def record(self):
         return dict(idx=self.idx, seed=self.seed, nominal=self.zeta is None, zeta=self.zeta,
                     K=self.K.tolist(), D=self.D.tolist(),
                     K_applied=None if self.K_applied is None else self.K_applied.tolist(),
                     active=[AXES[i] for i in self.active], amp=self.amp.tolist(), bias=self.bias.tolist(),
-                    freqs_hz=self.freqs, phase_times=self.times, aborted=self.aborted)
+                    freqs_hz=self.freqs, drift=self.drift.tolist(), drift_s=self.drift_s,
+                    guard=None if self.guard is None else dict(t=self.guard[2], w=self.guard[1]),
+                    phase_times=self.times, aborted=self.aborted)
 
 
 class ProbeSession:
@@ -243,14 +282,20 @@ class ProbeSession:
                     tr.times[name] = self.clock()
                     if name == 'excite':
                         tr.K_applied = np.asarray(self.env.imp.K, float).copy()
+                        self._F0 = W[:3].copy()             # the guard measures the rise from here
                         if not np.allclose(tr.K_applied, tr.K, rtol=0.02):
                             print(f'\nprobe: WARNING trial {tr.idx} K is {tr.K_applied.round(0)}, asked {tr.K.round(0)}')
+            if (tr.guard is None and tr.drift_s > 0 and tr.phase_start['excite'] <= i < tr.phase_start['ramp_out']
+                    and np.linalg.norm(W[:3] - self._F0) > self.cfg.drift_guard):
+                tr.guard = (i, float(tr.w[i]), self.clock())
+                print(f'\nprobe: trial {tr.idx} drift guard at w {tr.w[i]:.2f} '
+                      f'({1e3 * tr.w[i] * np.linalg.norm(tr.drift[:3]):.0f} mm)')
             if i >= len(tr.offsets):
                 tr.times['end'] = self.clock()
                 pose = URPose(*self.anchor)
                 self._next()
             else:
-                pose = compose(self.anchor, tr.offsets[i])
+                pose = compose(self.anchor, tr.offset(i))
 
         elif self.state == 'return':
             self._pstops = self.env.pstop_count
@@ -294,7 +339,7 @@ class ExcitationProbe(Teleoperation):
     def pre_run(self):
         print('============ EXCITATION PROBE ============')
         print('Teleop as teleoperation.py. DpadRight: probe here. DpadLeft: stop the probe.')
-        print(f'{self.args.trials} trials per session, about {self.trial_seconds():.0f} s each.')
+        print(f'{self.args.trials} trials per session, about {self.trial_seconds():.0f} s each (drift trials longer).')
         print('==========================================')
 
     def trial_seconds(self):
@@ -414,6 +459,16 @@ def main():
     g.add_argument('--n_freq', type=int, default=10)
     g.add_argument('--excite_s', type=float, default=8.0)
     g.add_argument('--taper_s', type=float, default=0.5)
+    g = parser.add_argument_group('drift (slow guarded translation on top of the wiggle)')
+    g.add_argument('--drift_frac', type=float, default=0.5, help='fraction of trials that drift; 0 = off')
+    g.add_argument('--drift_axes', nargs='*', default=['x', 'y', 'z'], choices=AXES[:3],
+                   help='TCP axes the drift direction spans')
+    g.add_argument('--drift_dist', type=float, nargs=2, default=[0.03, 0.06], help='drift length [m], uniform')
+    g.add_argument('--drift_speed', type=float, nargs=2, default=[0.005, 0.015],
+                   help='mean drift speed [m/s], uniform; the excitation stretches to fit')
+    g.add_argument('--drift_guard', type=float, default=10.0,
+                   help='[N] freeze the drift when filtered |F| rises this much over its value at the '
+                        'start of the excitation; keep drift_guard + budget below abort_force')
     g = parser.add_argument_group('timing and safety')
     g.add_argument('--prep_s', type=float, default=0.6, help='hold at the anchor before the first trial')
     g.add_argument('--settle_s', type=float, default=0.5, help='hold after each gain change')
