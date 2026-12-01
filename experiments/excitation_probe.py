@@ -392,6 +392,7 @@ def main():
     parser.add_argument('--seed', type=int, default=None)
     parser.add_argument('--autounplug', action=argparse.BooleanOptionalAction, default=False,
                         help='unplug when the network comes up, as teleoperation.py does')
+    parser.add_argument('--note', type=str, default='', help='A text note about this episode')
     g = parser.add_argument_group('trials')
     g.add_argument('--trials', type=int, default=8, help='trials per session')
     g.add_argument('--nominal', action=argparse.BooleanOptionalAction, default=True,
