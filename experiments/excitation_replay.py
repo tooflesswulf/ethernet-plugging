@@ -24,8 +24,13 @@ the wrench the controller used (F_c, body at the TCP). No z-force mode while rec
 
 Each repeat (trial): settle at the anchor at the base gains (the arm is at rest there within
 ~0.5 s -- at the toml gains and the feedforward off, D/K is ~3 s and a repeat would start
-wherever the last one left the arm),
-switch to the trial's gains (K log-uniform per TCP axis or isotropic, zeta log-uniform,
+wherever the last one left the arm). The settle starts with env.reanchor(), which drops the
+FDCC gain-change hold: every gain switch keeps the part of K xi the measured wrench balances,
+and with the F/T bias drifting to 2-3 N at rest that offset ratcheted up trial after trial
+(episode000001: up to 46 mm and 21 deg off the commanded path, nothing cleared it but an
+abort). Every --zero_ft_every-th trial then re-zeros the F/T sensor at the anchor (free
+space, at rest, checked) before the gains change; the demo is recorded on a fresh zero too.
+Then switch to the trial's gains (K log-uniform per TCP axis or isotropic, zeta log-uniform,
 D = 2 zeta sqrt(M K)) while still at rest in free space, play, min-jerk back to the anchor,
 base gains again for the rest. The
 target played is, by --conditions (drawn per trial):
@@ -50,9 +55,13 @@ so |delta| <= (budget - max |F_demo|) / K_n. Both logged.
 A trial aborts above --abort_force / --abort_torque or on a protective stop: target to the
 arm, toml gains, min-jerk back to the anchor, next trial (as excitation_probe.py).
 
+A demo whose peak |F_c| is above --demo_max_F is discarded: the invlaw shift room is
+budget - F_max (episode000001's 32.5 N demo clipped every shift to 0), and a demo near the
+abort force aborts its own references.
+
 Logged next to rawdata.h5: replay.json (per session: anchor, demo summary, config; per trial:
 gains asked / applied, condition, delta and normal, K scaling, phase times on the env clock,
-abort) and replay_demo<N>.npz (the demo: t, target / pose relative to the anchor, F_c, xi).
+abort, the hold cleared at the settle and the hold in force at the play, F/T zero) and replay_demo<N>.npz (the demo: t, target / pose relative to the anchor, F_c, xi).
 """
 from pathlib import Path
 import argparse
@@ -89,6 +98,24 @@ def relative(anchor, pose):
 
 def absolute(anchor, rel):
     return compose_body(np.repeat(np.asarray(anchor, float)[None], len(rel), 0), rel)
+
+
+def hold_vec(imp):
+    """fdcc.Impedance.hold as [base shift; rotvec on the target's axes] (one tuple: a consistent read)."""
+    hp, Rh = imp.hold
+    return np.r_[hp, R.from_matrix(Rh).as_rotvec()].tolist()
+
+
+def zero_ft_blocker(st, anchor, max_N, max_mm):
+    """Why the F/T sensor must not be zeroed now (None = ok): only at rest in free space."""
+    f = float(np.linalg.norm(np.asarray(st['filtered_force'], float)[:3]))
+    if f > max_N:
+        return f'|F| {f:.1f} N > {max_N} N'
+    if anchor is not None:
+        d = 1e3 * float(np.linalg.norm(np.asarray(st['actual_pose'], float)[:3] - anchor[:3]))
+        if d > max_mm:
+            return f'{d:.1f} mm from the anchor'
+    return None
 
 
 def body_twist_acc(pose, win=9):
@@ -215,7 +242,11 @@ class Trial:
                    for i in range(n(cfg.ramp_s))]
         ramp_out = [interpolate(URPose(*end), URPose(*anchor), min_jerk(i / max(n(cfg.ramp_s) - 1, 1)))
                     for i in range(n(cfg.ramp_s))]
-        parts = [('settle', np.repeat(anchor[None], n(cfg.settle_s), 0)),
+        self.zero = cfg.zero_ft_every > 0 and idx % cfg.zero_ft_every == 0
+        parts = [('settle', np.repeat(anchor[None], n(cfg.settle_s), 0))]
+        if self.zero:
+            parts.append(('zero', np.repeat(anchor[None], n(cfg.zero_s), 0)))
+        parts += [
                  ('arm', np.repeat(anchor[None], n(cfg.gain_ramp_s + 0.1), 0)),     # trial gains ramp in
                  ('ramp_in', np.array(ramp_in, float)),
                  ('play', tgt),
@@ -226,13 +257,17 @@ class Trial:
         self.times = {}
         self.K_applied = None
         self.aborted = None
+        self.hold_cleared = None            # [base shift; rotvec] dropped at the settle
+        self.hold_play = None               # the hold in force when the play starts
+        self.zero_ft = None                 # True, or why it was skipped
 
     def record(self):
         return dict(idx=self.idx, seed=self.seed, reference=self.reference, condition=self.condition,
                     zeta=self.zeta, K=self.K.tolist(), D=self.D.tolist(), K_scale=self.K_scale.tolist(),
                     K_applied=None if self.K_applied is None else self.K_applied.tolist(),
                     delta=self.delta, delta_asked=self.delta_asked, normal=self.normal.tolist(),
-                    phase_times=self.times, aborted=self.aborted)
+                    phase_times=self.times, aborted=self.aborted, hold_cleared=self.hold_cleared,
+                    hold_play=self.hold_play, zero_ft=self.zero_ft)
 
 
 class ReplaySession:
@@ -292,7 +327,8 @@ class ReplaySession:
         self.env.set_gains(K=K, D=D, frame='tool', ramp_s=self.cfg.gain_ramp_s)
 
     def _next(self):
-        self.rexec.save_replay_log()
+        if len(self.trials) % self.cfg.save_every == 0:
+            self.rexec.save_replay_log()        # json.dumps holds the GIL: 10-40 ms control gaps
         out_of_time = time.perf_counter() - self.t0 > self.cfg.session_s
         if self.stop_reason is not None or len(self.trials) >= self.cfg.trials or out_of_time:
             self.done = True
@@ -326,10 +362,21 @@ class ReplaySession:
             for name, s in tr.phase_start.items():
                 if i >= s and name not in tr.times:
                     tr.times[name] = self.clock()
-                    if name == 'arm':
+                    if name == 'settle':
+                        tr.hold_cleared = hold_vec(self.env.imp)
+                        self.env.reanchor()     # drops the hold; the leash walks the target back
+                    elif name == 'zero':
+                        why = zero_ft_blocker(st, self.anchor, self.cfg.zero_max_N, self.cfg.zero_max_mm)
+                        if why is None:
+                            self.env.request_zero_ft()
+                        else:
+                            print(f'\nreplay: trial {tr.idx}: F/T zero skipped ({why})')
+                        tr.zero_ft = True if why is None else why
+                    elif name == 'arm':
                         self.env.set_gains(K=tr.K, D=tr.D, frame='tool', ramp_s=self.cfg.gain_ramp_s)
                     elif name == 'play':
                         tr.K_applied = np.asarray(self.env.imp.K, float).copy()
+                        tr.hold_play = hold_vec(self.env.imp)
                     elif name == 'rest':
                         self._set_base_gains()
             if i >= len(tr.targets):
@@ -369,6 +416,7 @@ class ExcitationReplay(Teleoperation):
         self.args = args
         self.rng = np.random.default_rng(args.seed)
         self.demo = None                    # recording
+        self._record_pending = False        # waiting for the F/T zero before recording
         self.session = None
         self.sessions = []
         self._last_dpad = (False, False)
@@ -426,19 +474,33 @@ class ExcitationReplay(Teleoperation):
                 self._end_session()
             return pose, self.iface.gripper_state, False, 0.
 
+        if self._record_pending:
+            if press_l:
+                self._record_pending = False
+                self._restore_controller()
+                print('\nreplay: demo cancelled')
+            elif not self.env._zero_ft_request:     # the control loop has zeroed
+                self._record_pending = False
+                anchor = np.asarray(self.env.restart_at_target(), float)
+                self.iface.targ_pose = anchor.copy()
+                self.demo = Demo(anchor)
+                print(f'\nreplay: recording demo at {URPose(*anchor)} (DpadRight: replay, DpadLeft: discard)')
+            return URPose(*self.iface.targ_pose), self.iface.gripper_state, False, 0.
         if self.demo is None and press_r:
             self._controller_for_session()
-            anchor = np.asarray(self.env.restart_at_target(), float)
-            self.iface.targ_pose = anchor.copy()
-            self.demo = Demo(anchor)
-            print(f'\nreplay: recording demo at {URPose(*anchor)} (DpadRight: replay, DpadLeft: discard)')
+            why = zero_ft_blocker(self.env.get_obs()['state'], None, self.args.zero_max_N, 0.0)
+            if why is None:
+                self.env.request_zero_ft()
+            else:
+                print(f'\nreplay: F/T zero before the demo skipped ({why}): start demos in free space')
+            self._record_pending = True
+            return self.get_action()
         elif self.demo is not None and (press_r or press_l or len(self.demo) >= self.args.demo_max_s * FS):
             demo, self.demo = self.demo, None
             if press_l or len(demo) < self.args.demo_min_s * FS:
                 print('\nreplay: demo discarded' + ('' if press_l else ' (too short)'))
                 self._restore_controller()
-            else:
-                self._start_session(demo)
+            elif self._start_session(demo):
                 return self.get_action()
 
         if self.demo is not None and self.iface.adaptive_mode:      # z-force rewrites the target's z
@@ -457,6 +519,11 @@ class ExcitationReplay(Teleoperation):
 
     def _start_session(self, demo):
         demo.finish(self.args.contact_N)
+        if self.args.demo_max_F > 0 and demo.F_max > self.args.demo_max_F:
+            print(f'\nreplay: demo discarded: max |F| {demo.F_max:.1f} N > --demo_max_F {self.args.demo_max_F} N '
+                  f'(the shift budget is {self.args.budget[0]} N, aborts at {self.args.abort_force} N). Press lighter.')
+            self._restore_controller()
+            return False
         self.session = ReplaySession(self, demo, self.args, self.rng)
         k = len(self.sessions)
         path = getattr(self.env, 'epi_path', None)
@@ -465,6 +532,7 @@ class ExcitationReplay(Teleoperation):
         s = demo.summary()
         print(f'\nreplay: session {k}: demo {s["duration_s"]:.1f} s, contact {100 * s["contact_frac"]:.0f}%, '
               f'max |F| {s["F_max"]:.1f} N, normal {np.round(s["normal"], 2).tolist()}')
+        return True
 
     def _end_session(self):
         s = self.session
@@ -482,7 +550,7 @@ class ExcitationReplay(Teleoperation):
             return
         recs = self.sessions + ([self.session.record()] if self.session is not None else [])
         tmp = Path(path) / 'replay.json.tmp'
-        tmp.write_text(json.dumps({'config': vars(self.args), 'sessions': recs}, indent=1))
+        tmp.write_text(json.dumps({'config': vars(self.args), 'sessions': recs}, separators=(',', ':')))
         os.replace(tmp, Path(path) / 'replay.json')
 
     def runtime_info(self):
@@ -496,7 +564,7 @@ class ExcitationReplay(Teleoperation):
             self.session.stop_reason = self.session.stop_reason or 'exit'
             self.session.done = True
             self._end_session()
-        elif self.demo is not None:
+        elif self.demo is not None or self._record_pending:
             self._restore_controller()
         super().close()
 
@@ -513,6 +581,8 @@ def main():
     g.add_argument('--demo_min_s', type=float, default=1.0)
     g.add_argument('--demo_max_s', type=float, default=15.0, help='recording stops here and the replay starts')
     g.add_argument('--contact_N', type=float, default=3.0, help='|F_c| above this = in contact (the normal)')
+    g.add_argument('--demo_max_F', type=float, default=20.0,
+                   help='[N] discard a demo whose peak |F_c| is above this (0 = keep all)')
     g = parser.add_argument_group('trials')
     g.add_argument('--trials', type=int, default=200, help='max trials per session')
     g.add_argument('--session_s', type=float, default=900.0, help='no new trial after this long')
@@ -536,6 +606,12 @@ def main():
     g.add_argument('--ramp_s', type=float, default=0.5, help='min-jerk anchor <-> the play\'s start / end')
     g.add_argument('--rest_s', type=float, default=0.8, help='at the base gains, after the ramp out')
     g.add_argument('--return_s', type=float, default=1.5, help='min-jerk back to the anchor after an abort')
+    g.add_argument('--zero_ft_every', type=int, default=8,
+                   help='re-zero the F/T sensor at the anchor before every n-th trial (with the reference); 0 = never')
+    g.add_argument('--zero_s', type=float, default=0.8, help='hold at the anchor after a zero request')
+    g.add_argument('--zero_max_N', type=float, default=6.0, help='[N] no zero above this filtered |F| (contact)')
+    g.add_argument('--zero_max_mm', type=float, default=5.0, help='[mm] no zero this far from the anchor')
+    g.add_argument('--save_every', type=int, default=10, help='write replay.json every n trials (and at the end)')
     g.add_argument('--wrench_clamp', type=float, nargs=2, default=[60., 6.])
     g.add_argument('--abort_force', type=float, default=35.0, help='[N], filtered')
     g.add_argument('--abort_torque', type=float, default=3.0, help='[Nm], filtered, about the flange')
