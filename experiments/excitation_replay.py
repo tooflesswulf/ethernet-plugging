@@ -515,7 +515,7 @@ def main():
     g.add_argument('--contact_N', type=float, default=3.0, help='|F_c| above this = in contact (the normal)')
     g = parser.add_argument_group('trials')
     g.add_argument('--trials', type=int, default=200, help='max trials per session')
-    g.add_argument('--session_s', type=float, default=600.0, help='no new trial after this long')
+    g.add_argument('--session_s', type=float, default=900.0, help='no new trial after this long')
     g.add_argument('--conditions', nargs='+', default=['raw', 'invlaw'], choices=['raw', 'invlaw'])
     g.add_argument('--ref_every', type=int, default=8, help='every n-th trial at the toml gains, raw, no shift; 0 = none')
     g.add_argument('--k_lin', type=float, nargs=2, default=[100., 3000.], help='K range [N/m], log-uniform')
