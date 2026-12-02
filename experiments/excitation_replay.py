@@ -17,6 +17,11 @@ stiff z), without the plug-in autodetect. Then:
     DpadLeft    stop recording / stop the session: back to the anchor, teleop resumes
     Square      exit (as always)
 
+--demo_speed_scale (1 = off) slows the sticks while recording. Approach speed sets most of the
+impact peak (cardboard replays: ~0.55 N per mm/s, plus ~11 N per decade of D at the same
+speed; FDCC tap test on a hard surface: 1.5 N + 1.08 N per mm/s), but the impact at natural
+teleop speed is what the gains are being searched for, so it is off by default.
+
 The demo is recorded at the BASE gains (--base_k, --base_zeta: stiff, critically damped, so
 teleop stays responsive) with the feedforward OFF (the controller the replay uses), so a 'raw'
 repeat at the base gains is the demo again. Per tick: the target sent, the arm's pose, and
@@ -39,6 +44,8 @@ target played is, by --conditions (drawn per trial):
     raw     the demo's target, moved by delta
     invlaw  the demo's arm path p with the law inverted for the new gains:
             target = p (+) (M a + D v - F_demo) / K   (body axes at p),  moved by delta
+            (F_demo smoothed over 0.2 s), zeta lowered until the leash can follow the target
+            (else played as 'raw'; zeta_asked / invlaw_fallback logged)
             -- in free space the arm then follows the demo's path at any gains, in contact
             the spring holds the demo's force at any K (a stiff K gets a small offset, a soft
             K a deep one): the K / offset trade-off, at the same nominal outcome.
@@ -52,12 +59,14 @@ the cardboard compresses, things move).
 
 Force budgets (the abort below catches the rest, but the filtered force it reads lags):
 'raw' at a stiffer K than the demo's pushes harder by K * xi_demo, so K is scaled down per
-axis until max |K xi_demo| <= --budget; 'invlaw' holds F_demo, and delta adds about K_n delta,
-so |delta| <= (budget - max |F_demo|) / K_n. Both logged.
+axis until max |K xi_demo| <= --budget; 'invlaw' holds F_demo. delta adds up to K_n delta
+(all of it on a stiff surface), so |delta| <= (budget - max |K xi_demo|) / K_n for 'raw' and
+(budget - max |F_demo|) / K_n for 'invlaw'. Both logged.
 A trial aborts above --abort_force / --abort_torque or on a protective stop: target to the
 arm, base gains, min-jerk back to the anchor (as the ramps), next trial.
 
-A demo whose peak |F_c| is above --demo_max_F is discarded: the invlaw shift room is
+A demo whose sustained |F_c| (0.2 s smoothed; the impact spike does not count) is above
+--demo_max_F is discarded: the invlaw shift room is
 budget - F_max (episode000001's 32.5 N demo clipped every shift to 0), and a demo near the
 abort force aborts its own references.
 
@@ -73,7 +82,7 @@ import time
 
 import numpy as np
 from scipy.signal import savgol_filter
-from scipy.spatial.transform import Rotation as R
+from scipy.spatial.transform import Rotation as R, Slerp
 
 from teleoperation import Teleoperation
 from robot.robot_execution import RobotExecution
@@ -118,6 +127,17 @@ def zero_ft_blocker(st, anchor, max_N, max_mm):
         if d > max_mm:
             return f'{d:.1f} mm from the anchor'
     return None
+
+
+def ramp_poses(a, b, m):
+    """m UR poses a -> b on a min-jerk profile, linear in position and slerp in rotation.
+    Vectorized: a list of interpolate() calls held the GIL for 60-150 ms at every trial start
+    (5 s ramps), stalling the 500 Hz control thread (episode000004)."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    tau = np.linspace(0.0, 1.0, max(m, 2))[:m] if m > 1 else np.zeros(1)
+    s = tau ** 3 * (10 - 15 * tau + 6 * tau ** 2)
+    rot = Slerp([0.0, 1.0], R.from_rotvec([a[3:], b[3:]]))(s).as_rotvec()
+    return np.c_[a[:3] + s[:, None] * (b[:3] - a[:3]), rot]
 
 
 def ramp_time(a, b, cfg, base_s=None):
@@ -176,6 +196,9 @@ class Demo:
         self.t = np.arange(len(self)) / FS          # its timeline is the tick count
         self.target, self.pose, self.F_c, self.xi = r['target'], r['pose'], r['F_c'], r['xi']
         self.V, self.A = body_twist_acc(self.pose)
+        # invlaw divides F by K: 1 N of filter noise is 7 mm of target jitter at K 140
+        w = min(21, len(self) - (1 - len(self) % 2))
+        self.F_s = savgol_filter(self.F_c, w, 2, axis=0) if w > 3 else self.F_c
         Fb = R.from_rotvec(self.pose[:, 3:]).apply(self.F_c[:, :3])            # base axes
         c = np.linalg.norm(Fb, axis=1) > contact_N
         self.contact_frac = float(c.mean())
@@ -184,11 +207,16 @@ class Demo:
             self.normal = n / np.linalg.norm(n)     # direction the surface pushes the tool
         else:
             self.normal = np.array([0.0, 0.0, 1.0])
-        self.F_max = float(np.linalg.norm(Fb, axis=1).max())
+        # F_max: the sustained force (0.2 s smoothing), what the budgets and --demo_max_F are
+        # about; F_peak: with the impact spike, which is the thing under study, not a limit
+        Fs = R.from_rotvec(self.pose[:, 3:]).apply(self.F_s[:, :3])
+        self.F_max = float(np.linalg.norm(Fs, axis=1).max())
+        self.F_peak = float(np.linalg.norm(Fb, axis=1).max())
 
     def summary(self):
         return dict(n=len(self), duration_s=float(self.t[-1]) if len(self) else 0.0,
-                    contact_frac=self.contact_frac, normal=self.normal.tolist(), F_max=self.F_max)
+                    contact_frac=self.contact_frac, normal=self.normal.tolist(), F_max=self.F_max,
+                    F_peak=self.F_peak)
 
     def save(self, path):
         np.savez(path, t=self.t, t_wall=self.t_wall, anchor=self.anchor, target=relative(self.anchor, self.target),
@@ -196,6 +224,12 @@ class Demo:
 
 
 # ---------------------------------------------------------------------- trials
+
+def base_mass(imp):
+    """fdcc.toml's virtual mass as 6 values: the base for every session, whatever imp.M is mid-ramp."""
+    M = np.asarray(imp.p.M, float).ravel()
+    return np.repeat(M, 3) if M.size == 2 else (np.full(6, M[0]) if M.size == 1 else M)
+
 
 def base_gains(cfg, M):
     """(K, D) on the tool axes for demos, the hold between trials and the reference."""
@@ -208,12 +242,18 @@ class Trial:
         self.idx = idx
         self.seed = int(rng.integers(2 ** 31))
         r = np.random.default_rng(self.seed)
-        M = np.asarray(M, float)
+        M = np.asarray(M, float).copy()             # the session's (base) virtual mass
         self.reference = cfg.ref_every > 0 and idx % cfg.ref_every == 0
         if self.reference:
             self.K, self.D = (np.asarray(g, float).copy() for g in ref_gains)
             self.zeta, self.condition, self.delta = None, 'raw', 0.0
         else:
+            # virtual mass (linear half): the impact peak on a stiff surface drops ~40% from
+            # 15 to 2 kg at the measured ~4 ms speedL delay (1-D sim); 15 kg was set because
+            # 10 kg rang at 25 Hz (fdcc.toml, 2026-09), not re-measured since. Drawn first
+            # so --m_lin 15 15 leaves every other draw as before
+            if cfg.m_lin[0] != cfg.m_lin[1]:
+                M[:3] = np.exp(r.uniform(*np.log(cfg.m_lin)))
             K = np.empty(6)
             iso = r.random() < cfg.iso_frac
             for sl, (lo, hi) in ((slice(0, 3), cfg.k_lin), (slice(3, 6), cfg.k_rot)):
@@ -222,10 +262,18 @@ class Trial:
             self.K = K
             self.condition = str(r.choice(cfg.conditions))
             self.delta = float(r.uniform(-1, 1) * cfg.shift_mm * 1e-3) if r.random() < cfg.shift_frac else 0.0
+        self.M = M
         self.K_scale = np.ones(6)
         self.delta_asked = self.delta
         n_b = demo.normal
 
+        self.zeta_asked = self.zeta
+        self.invlaw_fallback = None
+        tgt = None
+        if self.condition == 'invlaw':
+            tgt = self._invlaw_target(cfg, demo, M)
+            if tgt is None:
+                self.condition = 'raw'
         if self.condition == 'raw':
             # a stiffer spring on the demo's target pushes harder by K * xi_demo: cap it
             if not self.reference:
@@ -235,18 +283,18 @@ class Trial:
                 self.K_scale = Kc / self.K
                 self.K = Kc
             tgt = demo.target
+            F_play = float(np.linalg.norm(self.K[:3] * demo.xi[:, :3], axis=1).max())    # spring force expected
         else:
-            # K_n along the normal (tool axes at the start) bounds the shift's extra force
-            n_tool = R.from_rotvec(demo.pose[0, 3:]).inv().apply(n_b)
-            K_n = float(self.K[:3] @ n_tool ** 2)
-            room = max(cfg.budget[0] - demo.F_max, 0.0) / K_n
-            self.delta = float(np.clip(self.delta, -room, room))
-            tgt = None
+            F_play = demo.F_max                                                         # the demo's, held
+        # K_n along the normal (tool axes at the start) bounds the shift's extra force. Both
+        # conditions: on cardboard the surface took up most of a raw shift, on metal all of
+        # it is K_n delta (4 mm at 3000 N/m = 12 N on top of the demo's force)
+        n_tool = R.from_rotvec(demo.pose[0, 3:]).inv().apply(n_b)
+        K_n = float(self.K[:3] @ n_tool ** 2)
+        room = max(cfg.budget[0] - F_play, 0.0) / K_n
+        self.delta = float(np.clip(self.delta, -room, room))
         if self.zeta is not None:
             self.D = 2 * self.zeta * np.sqrt(M * self.K)
-        if tgt is None:
-            xi = (M * demo.A + self.D * demo.V - demo.F_c) / self.K
-            tgt = compose_body(demo.pose, xi)
         tgt = tgt.copy()
         tgt[:, :3] += self.delta * n_b
         self.normal = n_b
@@ -254,18 +302,17 @@ class Trial:
         n = lambda s: max(int(s * FS), 1)
         anchor = demo.anchor
         start, end = tgt[0], tgt[-1]
-        ramp = lambda a, b: [interpolate(URPose(*a), URPose(*b), min_jerk(i / max(m - 1, 1)))
-                             for m in [n(ramp_time(a, b, cfg))] for i in range(m)]
-        ramp_in, ramp_out = ramp(anchor, start), ramp(end, anchor)
+        ramp_in = ramp_poses(anchor, start, n(ramp_time(anchor, start, cfg)))
+        ramp_out = ramp_poses(end, anchor, n(ramp_time(end, anchor, cfg)))
         self.zero = cfg.zero_ft_every > 0 and idx % cfg.zero_ft_every == 0
         parts = [('settle', np.repeat(anchor[None], n(cfg.settle_s), 0))]
         if self.zero:
             parts.append(('zero', np.repeat(anchor[None], n(cfg.zero_s), 0)))
         parts += [
                  ('arm', np.repeat(anchor[None], n(cfg.gain_ramp_s + 0.1), 0)),     # trial gains ramp in
-                 ('ramp_in', np.array(ramp_in, float)),
+                 ('ramp_in', ramp_in),
                  ('play', tgt),
-                 ('ramp_out', np.array(ramp_out, float)),
+                 ('ramp_out', ramp_out),
                  ('rest', np.repeat(anchor[None], n(cfg.rest_s), 0))]
         self.targets = np.concatenate([p for _, p in parts])
         self.phase_start = dict(zip([name for name, _ in parts], np.cumsum([0] + [len(p) for _, p in parts[:-1]])))
@@ -276,9 +323,46 @@ class Trial:
         self.hold_play = None               # the hold in force when the play starts
         self.zero_ft = None                 # True, or why it was skipped
 
+    def _invlaw_target(self, cfg, demo, M):
+        """
+        The invlaw target at the drawn gains, or at the largest zeta (down to --zeta's floor)
+        whose target the leash can follow; None if none can (the trial falls back to 'raw').
+        The target leads the path by (M a + D v - F) / K: at a soft K and a high zeta that
+        lead moved at up to ~900 mm/s and the leash (80 mm/s, leash_N) held it back, so the
+        arm missed the demo's path by 25-76 mm (episode000004, zeta > 3).
+        """
+        def build(zeta):
+            D = 2 * zeta * np.sqrt(M * self.K)
+            xi = (M * demo.A + D * demo.V - demo.F_s) / self.K
+            w = min(21, len(xi) - (1 - len(xi) % 2))
+            if w > 3:       # A is a second difference of the pose: its noise / K was ~70 mm/s of target speed
+                xi = savgol_filter(xi, w, 2, axis=0)
+            tgt = compose_body(demo.pose, xi)
+            speed = np.linalg.norm(np.diff(tgt[:, :3], axis=0), axis=1).max() * FS
+            force = np.linalg.norm(self.K[:3] * xi[:, :3], axis=1).max()
+            return tgt, speed <= 0.8 * cfg.leash_speed and force <= cfg.invlaw_max_force, (speed, force)
+
+        tgt, ok, why = build(self.zeta)
+        if ok:
+            return tgt
+        lo, hi = np.log(cfg.zeta[0]), np.log(self.zeta)
+        best, ok_lo, why_lo = build(np.exp(lo))
+        if not ok_lo:
+            self.invlaw_fallback = dict(zeta=self.zeta, speed=float(why_lo[0]), force=float(why_lo[1]))
+            return None
+        for _ in range(8):
+            mid = 0.5 * (lo + hi)
+            t_mid, ok_mid, _ = build(np.exp(mid))
+            if ok_mid:
+                lo, best = mid, t_mid
+            else:
+                hi = mid
+        self.zeta = float(np.exp(lo))
+        return best
+
     def record(self):
         return dict(idx=self.idx, seed=self.seed, reference=self.reference, condition=self.condition,
-                    zeta=self.zeta, K=self.K.tolist(), D=self.D.tolist(), K_scale=self.K_scale.tolist(),
+                    M=self.M.tolist(), zeta=self.zeta, zeta_asked=self.zeta_asked, invlaw_fallback=self.invlaw_fallback, K=self.K.tolist(), D=self.D.tolist(), K_scale=self.K_scale.tolist(),
                     K_applied=None if self.K_applied is None else self.K_applied.tolist(),
                     delta=self.delta, delta_asked=self.delta_asked, normal=self.normal.tolist(),
                     phase_times=self.times, aborted=self.aborted, hold_cleared=self.hold_cleared,
@@ -292,7 +376,7 @@ class ReplaySession:
         self.rexec, self.env, self.cfg, self.rng = rexec, rexec.env, cfg, rng
         self.demo = demo
         self.anchor = demo.anchor
-        self.M = np.asarray(self.env.imp.M, float)
+        self.M = base_mass(self.env.imp)
         self.base = self.ref = base_gains(cfg, self.M)
         self.trials = []
         self.state = 'prep'
@@ -333,14 +417,41 @@ class ReplaySession:
         tr = Trial(len(self.trials), self.rng, self.cfg, self.demo, self.M, self.ref)
         self.trials.append(tr)
         self._set_base_gains()
+        self._V_hist = []
         self.state, self.t_state = 'trial', time.perf_counter()
         Ks = ' '.join(f'{k:.0f}' for k in tr.K)
+        Ms = f'  M {tr.M[0]:.1f}' if tr.M[0] != self.M[0] else ''
         tag = 'REFERENCE' if tr.reference else f'{tr.condition:6s} zeta {tr.zeta:.2f}'
-        print(f'\nreplay: trial {tr.idx}  {tag}  K [{Ks}]  delta {1e3 * tr.delta:+.1f} mm')
+        if tr.invlaw_fallback is not None:
+            tag += ' (invlaw not playable)'
+        elif tr.zeta_asked is not None and tr.zeta < tr.zeta_asked:
+            tag += f' (asked {tr.zeta_asked:.2f})'
+        print(f'\nreplay: trial {tr.idx}  {tag}  K [{Ks}]{Ms}  delta {1e3 * tr.delta:+.1f} mm')
+
+    def _ringing(self):
+        """
+        rms of the commanded velocity's high-frequency part (minus a 5-tick centred mean) over
+        the last 0.3 s, mm/s, if above --ring_abort (else None). A low virtual mass can ring
+        (25 Hz at 10 kg in 2026-09); the filtered force the force abort reads does not see it.
+        Episodes 1-4 at M 15 kg, impacts included: p99.9 1.1, max 1.7 mm/s.
+        """
+        V = self.env.imp.last.get('V')
+        if V is None or self.cfg.ring_abort <= 0:
+            return None
+        h = self._V_hist
+        h.append(np.asarray(V[:3], float))
+        if len(h) > 34:
+            del h[0]
+        if len(h) < 34:
+            return None
+        v = np.array(h)
+        hp = v[2:-2] - np.mean([v[k:len(v) - 4 + k] for k in range(5)], axis=0)
+        rms = 1e3 * float(np.sqrt((np.linalg.norm(hp, axis=1) ** 2).mean()))
+        return rms if rms > self.cfg.ring_abort else None
 
     def _set_base_gains(self):
         K, D = self.base
-        self.env.set_gains(K=K, D=D, frame='tool', ramp_s=self.cfg.gain_ramp_s)
+        self.env.set_gains(K=K, D=D, M=self.M, frame='tool', ramp_s=self.cfg.gain_ramp_s)
 
     def _next(self):
         if len(self.trials) % self.cfg.save_every == 0:
@@ -359,8 +470,12 @@ class ReplaySession:
             self.request_stop(f'FDCC halt: {self.env.fdcc_halt}')
 
         if self.state == 'prep':
-            pose = URPose(*self.anchor)
-            if el >= self.cfg.prep_s:
+            # from where the demo ended (196 mm away in episode000004) to the anchor
+            if self.ret_from is None:
+                self.ret_from = np.asarray(st['actual_pose'], float)
+                self.ret_s = ramp_time(self.ret_from, self.anchor, self.cfg, 0.0)
+            pose = interpolate(URPose(*self.ret_from), URPose(*self.anchor), min_jerk(min(el / max(self.ret_s, 1e-3), 1.0)))
+            if el >= self.ret_s + self.cfg.prep_s:
                 self._start_trial()
 
         elif self.state == 'trial':
@@ -373,6 +488,10 @@ class ReplaySession:
                 return self.tick()
             if f > self.cfg.abort_force or tq > self.cfg.abort_torque:
                 self._abort_to_anchor(f'|F| {f:.1f} N |tau| {tq:.2f} Nm')
+                return self.tick()
+            ring = self._ringing()
+            if ring is not None:
+                self._abort_to_anchor(f'ringing: {ring:.1f} mm/s high-frequency velocity')
                 return self.tick()
             i = int(el * FS)
             for name, s in tr.phase_start.items():
@@ -391,7 +510,7 @@ class ReplaySession:
                             print(f'\nreplay: trial {tr.idx}: F/T zero skipped ({why})')
                         tr.zero_ft = True if why is None else why
                     elif name == 'arm':
-                        self.env.set_gains(K=tr.K, D=tr.D, frame='tool', ramp_s=self.cfg.gain_ramp_s)
+                        self.env.set_gains(K=tr.K, D=tr.D, M=tr.M, frame='tool', ramp_s=self.cfg.gain_ramp_s)
                     elif name == 'play':
                         tr.K_applied = np.asarray(self.env.imp.K, float).copy()
                         tr.hold_play = hold_vec(self.env.imp)
@@ -438,6 +557,7 @@ class ExcitationReplay(Teleoperation):
         self.rng = np.random.default_rng(args.seed)
         self.demo = None                    # recording
         self._record_pending = False        # waiting for the F/T zero before recording
+        self._stick_speed = None            # the interface's speeds, while slowed for a demo
         self.session = None
         self.sessions = []
         self._last_dpad = (False, False)
@@ -466,12 +586,21 @@ class ExcitationReplay(Teleoperation):
         if self.stiff_z:
             self.toggle_stiff_z()
         imp = self.env.imp
-        K, D = base_gains(self.args, imp.M)
-        self.env.set_gains(K=K, D=D, frame='tool', ramp_s=self.args.gain_ramp_s)
+        M = base_mass(imp)
+        K, D = base_gains(self.args, M)
+        self.env.set_gains(K=K, D=D, M=M, frame='tool', ramp_s=self.args.gain_ramp_s)
         if self._saved is None:
             self._saved = (self.env._feedforward, np.array(imp.p.clamp, float))
         self.env.set_feedforward(False)
         imp.p.clamp = np.array(self.args.wrench_clamp, float)
+        self.env.leash_speed = [self.args.leash_speed, float(imp.p.speed[1])]
+
+    def _slow_sticks(self, on):
+        if on and self._stick_speed is None:
+            self._stick_speed = self.iface.speed.copy()
+            self.iface.speed = self._stick_speed * self.args.demo_speed_scale
+        elif not on and self._stick_speed is not None:
+            self.iface.speed, self._stick_speed = self._stick_speed, None
 
     def _restore_controller(self):
         self.env.restore_gains()
@@ -480,6 +609,7 @@ class ExcitationReplay(Teleoperation):
             self.env.set_feedforward(ff)
             self.env.imp.p.clamp = clamp
             self._saved = None
+        self.env.leash_speed = None
 
     def get_action(self):
         st = self.iface.dualsense.state
@@ -505,6 +635,7 @@ class ExcitationReplay(Teleoperation):
                 anchor = np.asarray(self.env.restart_at_target(), float)
                 self.iface.targ_pose = anchor.copy()
                 self.demo = Demo(anchor)
+                self._slow_sticks(True)
                 print(f'\nreplay: recording demo at {URPose(*anchor)} (DpadRight: replay, DpadLeft: discard)')
             return URPose(*self.iface.targ_pose), self.iface.gripper_state, False, 0.
         if self.demo is None and press_r:
@@ -518,6 +649,7 @@ class ExcitationReplay(Teleoperation):
             return self.get_action()
         elif self.demo is not None and (press_r or press_l or len(self.demo) >= self.args.demo_max_s * FS):
             demo, self.demo = self.demo, None
+            self._slow_sticks(False)
             if press_l or len(demo) < self.args.demo_min_s * FS:
                 print('\nreplay: demo discarded' + ('' if press_l else ' (too short)'))
                 self._restore_controller()
@@ -541,7 +673,7 @@ class ExcitationReplay(Teleoperation):
     def _start_session(self, demo):
         demo.finish(self.args.contact_N)
         if self.args.demo_max_F > 0 and demo.F_max > self.args.demo_max_F:
-            print(f'\nreplay: demo discarded: max |F| {demo.F_max:.1f} N > --demo_max_F {self.args.demo_max_F} N '
+            print(f'\nreplay: demo discarded: sustained |F| {demo.F_max:.1f} N > --demo_max_F {self.args.demo_max_F} N '
                   f'(the shift budget is {self.args.budget[0]} N, aborts at {self.args.abort_force} N). Press lighter.')
             self._restore_controller()
             return False
@@ -552,7 +684,7 @@ class ExcitationReplay(Teleoperation):
             demo.save(Path(path) / f'replay_demo{k}.npz')
         s = demo.summary()
         print(f'\nreplay: session {k}: demo {s["duration_s"]:.1f} s, contact {100 * s["contact_frac"]:.0f}%, '
-              f'max |F| {s["F_max"]:.1f} N, normal {np.round(s["normal"], 2).tolist()}')
+              f'sustained |F| {s["F_max"]:.1f} N (peak {s["F_peak"]:.1f}), normal {np.round(s["normal"], 2).tolist()}')
         return True
 
     def _end_session(self):
@@ -586,6 +718,7 @@ class ExcitationReplay(Teleoperation):
             self.session.done = True
             self._end_session()
         elif self.demo is not None or self._record_pending:
+            self._slow_sticks(False)
             self._restore_controller()
         super().close()
 
@@ -600,10 +733,12 @@ def main():
     parser.add_argument('--images', action=argparse.BooleanOptionalAction, default=False)
     g = parser.add_argument_group('demo')
     g.add_argument('--demo_min_s', type=float, default=1.0)
-    g.add_argument('--demo_max_s', type=float, default=15.0, help='recording stops here and the replay starts')
+    g.add_argument('--demo_speed_scale', type=float, default=1.0,
+                   help='stick speeds x this while recording (approach speed sets the impact force)')
+    g.add_argument('--demo_max_s', type=float, default=30.0, help='recording stops here and the replay starts')
     g.add_argument('--contact_N', type=float, default=3.0, help='|F_c| above this = in contact (the normal)')
     g.add_argument('--demo_max_F', type=float, default=20.0,
-                   help='[N] discard a demo whose peak |F_c| is above this (0 = keep all)')
+                   help='[N] discard a demo whose sustained (0.2 s) |F_c| is above this (0 = keep all)')
     g = parser.add_argument_group('trials')
     g.add_argument('--trials', type=int, default=30,
                    help='max trials per session: many short sessions over different demos beat one long one')
@@ -613,7 +748,16 @@ def main():
     g.add_argument('--k_lin', type=float, nargs=2, default=[100., 3000.], help='K range [N/m], log-uniform')
     g.add_argument('--k_rot', type=float, nargs=2, default=[3., 100.], help='K range [Nm/rad], log-uniform')
     g.add_argument('--iso_frac', type=float, default=0.3, help='fraction of trials with K equal on each half')
+    g.add_argument('--m_lin', type=float, nargs=2, default=[15., 15.],
+                   help='virtual mass range [kg] (linear half), log-uniform; 15 15 = fixed. Rotation stays at the base')
+    g.add_argument('--ring_abort', type=float, default=5.0,
+                   help='[mm/s] abort a trial when the commanded velocity rings above this (0.3 s rms, high-pass); 0 = off')
     g.add_argument('--zeta', type=float, nargs=2, default=[0.7, 8.0], help='damping ratio range, log-uniform')
+    g.add_argument('--leash_speed', type=float, default=0.5,
+                   help='[m/s] env leash target speed during sessions (the arm stays clamped at 0.08); invlaw '
+                        'targets over 0.8x this get a lower zeta')
+    g.add_argument('--invlaw_max_force', type=float, default=35.0,
+                   help='[N] ... or whose spring force |K xi| exceeds this (the leash holds 40 N)')
     g.add_argument('--shift_frac', type=float, default=0.6, help='fraction of trials with a geometry shift')
     g.add_argument('--shift_mm', type=float, default=4.0, help='shift along the contact normal, uniform +-')
     g.add_argument('--budget', type=float, nargs=2, default=[25., 2.0],

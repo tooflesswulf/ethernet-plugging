@@ -183,6 +183,7 @@ class Env:
         self._gain_request = None        # applied by the control loop (imp is not thread-safe)
         self._reanchor_request = False   # see reanchor()
         self._feedforward = True         # see set_feedforward()
+        self.leash_speed = None          # [m/s, rad/s] the leash walks the target at; None = imp's speed limit
         zf = self.fdcc_cfg['zforce']
         self.zforce_gain, self.zforce_max_speed = zf['gain'], zf['max_speed']
         self._zf_target = None           # adaptive z-force target, see zforce_target()
@@ -602,8 +603,12 @@ class Env:
         """
         imp = self.imp
         prev = np.asarray(actual_pose if self._leashed is None else self._leashed, float)
+        # leash_speed: a scripted target may lead the arm faster than the arm may move (the
+        # excitation replay's inverted law at a soft K: (D v - F) / K changes at ~100 N/s / K);
+        # the spring force stays bounded by leash_N and the twist by imp's speed clamp
+        speed = imp.p.speed if self.leash_speed is None else np.asarray(self.leash_speed, float)
         self._leashed, held = fdcc.leash_step(prev, des_pose, actual_pose, self.leash_N,
-                                              imp.p.speed * self.dt, weight=imp.K,
+                                              speed * self.dt, weight=imp.K,
                                               frame=imp.frame, hold=imp.hold)
         self._leash_held = any(held)
         return URPose(*self._leashed)
