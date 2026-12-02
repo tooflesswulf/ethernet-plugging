@@ -1,0 +1,553 @@
+"""
+Excitation replay: demonstrate a short motion by teleop, then let the robot repeat it at
+randomized impedance gains, so every repeat is the same intent and only the gains (and a
+deliberate geometry error) change. For learning which gains serve a motion -- including the
+moment contact arrives -- without the operator in the loop (round 1, excitation_teleop.py:
+the operator adapted to the gains, and the state at any moment already encoded them).
+
+    python experiments/excitation_replay.py --path ../data/excitation-replay
+
+Meant for simple direct contact (the bare end effector on cardboard, later metal): start
+and end each demo in free space a little above the surface, touch / press / wiggle / slide
+in between. Teleop is teleoperation.py's (sticks, Circle gripper, Triangle z-force, Cross
+stiff z), without the plug-in autodetect. Then:
+
+    DpadRight   start recording a demo at the current target (z-force mode is left first)
+    DpadRight   stop recording: the replay session starts at once
+    DpadLeft    stop recording / stop the session: back to the anchor, teleop resumes
+    Square      exit (as always)
+
+The demo is recorded at the BASE gains (--base_k, --base_zeta: stiff, critically damped, so
+teleop stays responsive) with the feedforward OFF (the controller the replay uses), so a 'raw'
+repeat at the base gains is the demo again. Per tick: the target sent, the arm's pose, and
+the wrench the controller used (F_c, body at the TCP). No z-force mode while recording.
+
+Each repeat (trial): settle at the anchor at the base gains (the arm is at rest there within
+~0.5 s -- at the toml gains and the feedforward off, D/K is ~3 s and a repeat would start
+wherever the last one left the arm),
+switch to the trial's gains (K log-uniform per TCP axis or isotropic, zeta log-uniform,
+D = 2 zeta sqrt(M K)) while still at rest in free space, play, min-jerk back to the anchor,
+base gains again for the rest. The
+target played is, by --conditions (drawn per trial):
+    raw     the demo's target, moved by delta
+    invlaw  the demo's arm path p with the law inverted for the new gains:
+            target = p (+) (M a + D v - F_demo) / K   (body axes at p),  moved by delta
+            -- in free space the arm then follows the demo's path at any gains, in contact
+            the spring holds the demo's force at any K (a stiff K gets a small offset, a soft
+            K a deep one): the K / offset trade-off, at the same nominal outcome.
+delta: with --shift_frac, a shift of the whole target along the demo's mean contact normal
+(base axes, from F_demo where |F| > --contact_N), uniform in +-shift_mm: a geometry error,
+the surface being where the demo did not find it. dF / delta against K is the stability-
+against-geometry-error measure, measured instead of modelled. Without contact in the demo
+the shift is along base z.
+Every --ref_every-th trial is the reference: base gains, 'raw', no shift (drift check:
+the cardboard compresses, things move).
+
+Force budgets (the abort below catches the rest, but the filtered force it reads lags):
+'raw' at a stiffer K than the demo's pushes harder by K * xi_demo, so K is scaled down per
+axis until max |K xi_demo| <= --budget; 'invlaw' holds F_demo, and delta adds about K_n delta,
+so |delta| <= (budget - max |F_demo|) / K_n. Both logged.
+A trial aborts above --abort_force / --abort_torque or on a protective stop: target to the
+arm, toml gains, min-jerk back to the anchor, next trial (as excitation_probe.py).
+
+Logged next to rawdata.h5: replay.json (per session: anchor, demo summary, config; per trial:
+gains asked / applied, condition, delta and normal, K scaling, phase times on the env clock,
+abort) and replay_demo<N>.npz (the demo: t, target / pose relative to the anchor, F_c, xi).
+"""
+from pathlib import Path
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+from scipy.signal import savgol_filter
+from scipy.spatial.transform import Rotation as R
+
+from teleoperation import Teleoperation
+from robot.robot_execution import RobotExecution
+from robot.interrupt_sequence import min_jerk
+from robot.util import URPose, interpolate
+
+FS = 100.0                  # control_freq of Teleoperation: one target per tick
+AXES = ('x', 'y', 'z', 'rx', 'ry', 'rz')
+
+
+# ---------------------------------------------------------------------- pose helpers
+
+def compose_body(pose, off):
+    """UR poses [N,6] moved by off [N,6] = [dp; drotvec] on each pose's own (body) axes."""
+    Rp = R.from_rotvec(pose[:, 3:])
+    return np.r_['1', pose[:, :3] + Rp.apply(off[:, :3]), (Rp * R.from_rotvec(off[:, 3:])).as_rotvec()]
+
+
+def relative(anchor, pose):
+    """UR poses [N,6] -> [p; rotvec] of anchor^-1 pose (on the anchor's axes)."""
+    Ra = R.from_rotvec(anchor[3:])
+    return np.r_['1', Ra.inv().apply(pose[:, :3] - anchor[:3]), (Ra.inv() * R.from_rotvec(pose[:, 3:])).as_rotvec()]
+
+
+def absolute(anchor, rel):
+    return compose_body(np.repeat(np.asarray(anchor, float)[None], len(rel), 0), rel)
+
+
+def body_twist_acc(pose, win=9):
+    """Smoothed body twist and its derivative of a pose sequence at FS (Savitzky-Golay)."""
+    Rm = R.from_rotvec(pose[:, 3:])
+    v = Rm[:-1].inv().apply(np.diff(pose[:, :3], axis=0)) * FS
+    w = (Rm[:-1].inv() * Rm[1:]).as_rotvec() * FS
+    V = np.r_[np.r_['1', v, w], np.zeros((1, 6))]
+    if len(V) > win:
+        V = savgol_filter(V, win, 2, axis=0)
+        A = savgol_filter(V, win, 2, deriv=1, delta=1 / FS, axis=0)
+    else:
+        A = np.zeros_like(V)
+    return V, A
+
+
+# ---------------------------------------------------------------------- demo
+
+class Demo:
+    """What the operator did, relative to the anchor (the target where recording started)."""
+
+    def __init__(self, anchor):
+        self.anchor = np.asarray(anchor, float)
+        self.rows = {'t': [], 'target': [], 'pose': [], 'F_c': [], 'xi': []}
+        self.t0 = time.perf_counter()
+
+    def add(self, target, pose, F_c, xi):
+        r = self.rows
+        r['t'].append(time.perf_counter() - self.t0)
+        r['target'].append(np.asarray(target, float))
+        r['pose'].append(np.asarray(pose, float))
+        r['F_c'].append(np.asarray(F_c, float))
+        r['xi'].append(np.asarray(xi, float))
+
+    def __len__(self):
+        return len(self.rows['t'])
+
+    def finish(self, contact_N):
+        """Arrays, the path's twist / acceleration, and the mean contact normal (base)."""
+        r = {k: np.array(v) for k, v in self.rows.items()}
+        self.t_wall = r['t']                        # the replay plays one sample per tick:
+        self.t = np.arange(len(self)) / FS          # its timeline is the tick count
+        self.target, self.pose, self.F_c, self.xi = r['target'], r['pose'], r['F_c'], r['xi']
+        self.V, self.A = body_twist_acc(self.pose)
+        Fb = R.from_rotvec(self.pose[:, 3:]).apply(self.F_c[:, :3])            # base axes
+        c = np.linalg.norm(Fb, axis=1) > contact_N
+        self.contact_frac = float(c.mean())
+        if c.any():
+            n = Fb[c].mean(0)
+            self.normal = n / np.linalg.norm(n)     # direction the surface pushes the tool
+        else:
+            self.normal = np.array([0.0, 0.0, 1.0])
+        self.F_max = float(np.linalg.norm(Fb, axis=1).max())
+
+    def summary(self):
+        return dict(n=len(self), duration_s=float(self.t[-1]) if len(self) else 0.0,
+                    contact_frac=self.contact_frac, normal=self.normal.tolist(), F_max=self.F_max)
+
+    def save(self, path):
+        np.savez(path, t=self.t, t_wall=self.t_wall, anchor=self.anchor, target=relative(self.anchor, self.target),
+                 pose=relative(self.anchor, self.pose), F_c=self.F_c, xi=self.xi, normal=self.normal)
+
+
+# ---------------------------------------------------------------------- trials
+
+def base_gains(cfg, M):
+    """(K, D) on the tool axes for demos, the hold between trials and the reference."""
+    K = np.r_[[cfg.base_k[0]] * 3, [cfg.base_k[1]] * 3]
+    return K, 2 * cfg.base_zeta * np.sqrt(np.asarray(M, float) * K)
+
+
+class Trial:
+    def __init__(self, idx, rng, cfg, demo, M, ref_gains):
+        self.idx = idx
+        self.seed = int(rng.integers(2 ** 31))
+        r = np.random.default_rng(self.seed)
+        M = np.asarray(M, float)
+        self.reference = cfg.ref_every > 0 and idx % cfg.ref_every == 0
+        if self.reference:
+            self.K, self.D = (np.asarray(g, float).copy() for g in ref_gains)
+            self.zeta, self.condition, self.delta = None, 'raw', 0.0
+        else:
+            K = np.empty(6)
+            iso = r.random() < cfg.iso_frac
+            for sl, (lo, hi) in ((slice(0, 3), cfg.k_lin), (slice(3, 6), cfg.k_rot)):
+                K[sl] = np.exp(r.uniform(np.log(lo), np.log(hi), 1 if iso else 3))
+            self.zeta = float(np.exp(r.uniform(*np.log(cfg.zeta))))
+            self.K = K
+            self.condition = str(r.choice(cfg.conditions))
+            self.delta = float(r.uniform(-1, 1) * cfg.shift_mm * 1e-3) if r.random() < cfg.shift_frac else 0.0
+        self.K_scale = np.ones(6)
+        self.delta_asked = self.delta
+        n_b = demo.normal
+
+        if self.condition == 'raw':
+            # a stiffer spring on the demo's target pushes harder by K * xi_demo: cap it
+            if not self.reference:
+                xi_max = np.abs(demo.xi).max(0)
+                cap = np.r_[[cfg.budget[0]] * 3, [cfg.budget[1]] * 3] / np.maximum(xi_max, 1e-9)
+                Kc = np.minimum(self.K, cap)
+                self.K_scale = Kc / self.K
+                self.K = Kc
+            tgt = demo.target
+        else:
+            # K_n along the normal (tool axes at the start) bounds the shift's extra force
+            n_tool = R.from_rotvec(demo.pose[0, 3:]).inv().apply(n_b)
+            K_n = float(self.K[:3] @ n_tool ** 2)
+            room = max(cfg.budget[0] - demo.F_max, 0.0) / K_n
+            self.delta = float(np.clip(self.delta, -room, room))
+            tgt = None
+        if self.zeta is not None:
+            self.D = 2 * self.zeta * np.sqrt(M * self.K)
+        if tgt is None:
+            xi = (M * demo.A + self.D * demo.V - demo.F_c) / self.K
+            tgt = compose_body(demo.pose, xi)
+        tgt = tgt.copy()
+        tgt[:, :3] += self.delta * n_b
+        self.normal = n_b
+
+        n = lambda s: max(int(s * FS), 1)
+        anchor = demo.anchor
+        start, end = tgt[0], tgt[-1]
+        ramp_in = [interpolate(URPose(*anchor), URPose(*start), min_jerk(i / max(n(cfg.ramp_s) - 1, 1)))
+                   for i in range(n(cfg.ramp_s))]
+        ramp_out = [interpolate(URPose(*end), URPose(*anchor), min_jerk(i / max(n(cfg.ramp_s) - 1, 1)))
+                    for i in range(n(cfg.ramp_s))]
+        parts = [('settle', np.repeat(anchor[None], n(cfg.settle_s), 0)),
+                 ('arm', np.repeat(anchor[None], n(cfg.gain_ramp_s + 0.1), 0)),     # trial gains ramp in
+                 ('ramp_in', np.array(ramp_in, float)),
+                 ('play', tgt),
+                 ('ramp_out', np.array(ramp_out, float)),
+                 ('rest', np.repeat(anchor[None], n(cfg.rest_s), 0))]
+        self.targets = np.concatenate([p for _, p in parts])
+        self.phase_start = dict(zip([name for name, _ in parts], np.cumsum([0] + [len(p) for _, p in parts[:-1]])))
+        self.times = {}
+        self.K_applied = None
+        self.aborted = None
+
+    def record(self):
+        return dict(idx=self.idx, seed=self.seed, reference=self.reference, condition=self.condition,
+                    zeta=self.zeta, K=self.K.tolist(), D=self.D.tolist(), K_scale=self.K_scale.tolist(),
+                    K_applied=None if self.K_applied is None else self.K_applied.tolist(),
+                    delta=self.delta, delta_asked=self.delta_asked, normal=self.normal.tolist(),
+                    phase_times=self.times, aborted=self.aborted)
+
+
+class ReplaySession:
+    """Plays the trials, one target pose per tick (the probe's state machine)."""
+
+    def __init__(self, rexec, demo, cfg, rng):
+        self.rexec, self.env, self.cfg, self.rng = rexec, rexec.env, cfg, rng
+        self.demo = demo
+        self.anchor = demo.anchor
+        self.M = np.asarray(self.env.imp.M, float)
+        self.base = self.ref = base_gains(cfg, self.M)
+        self.trials = []
+        self.state = 'prep'
+        self.t_state = time.perf_counter()
+        self.ret_from = None
+        self._pstops = self.env.pstop_count
+        self.stop_reason = None
+        self.done = False
+        self.t_start = self.clock()
+        self.t0 = time.perf_counter()
+        self.last_pose = URPose(*self.anchor)
+
+    def clock(self):
+        return time.time() - self.env.t0    # rawdata.h5's clock
+
+    @property
+    def trial(self):
+        return self.trials[-1] if self.trials else None
+
+    def request_stop(self, reason):
+        if self.stop_reason is None:
+            self.stop_reason = reason
+            print(f'\nreplay: stopping ({reason})')
+            self._abort_to_anchor(reason)
+
+    def _abort_to_anchor(self, why):
+        if self.state == 'trial':
+            tr = self.trial
+            tr.aborted, tr.times['abort'] = why, self.clock()
+            print(f'\nreplay: trial {tr.idx} aborted: {why}')
+        self.env.reanchor()
+        self.env.restore_gains()
+        self.ret_from = np.asarray(self.env.get_obs()['state']['actual_pose'], float)
+        self.state, self.t_state = 'return', time.perf_counter()
+
+    def _start_trial(self):
+        tr = Trial(len(self.trials), self.rng, self.cfg, self.demo, self.M, self.ref)
+        self.trials.append(tr)
+        self._set_base_gains()
+        self.state, self.t_state = 'trial', time.perf_counter()
+        Ks = ' '.join(f'{k:.0f}' for k in tr.K)
+        tag = 'REFERENCE' if tr.reference else f'{tr.condition:6s} zeta {tr.zeta:.2f}'
+        print(f'\nreplay: trial {tr.idx}  {tag}  K [{Ks}]  delta {1e3 * tr.delta:+.1f} mm')
+
+    def _set_base_gains(self):
+        K, D = self.base
+        self.env.set_gains(K=K, D=D, frame='tool', ramp_s=self.cfg.gain_ramp_s)
+
+    def _next(self):
+        self.rexec.save_replay_log()
+        out_of_time = time.perf_counter() - self.t0 > self.cfg.session_s
+        if self.stop_reason is not None or len(self.trials) >= self.cfg.trials or out_of_time:
+            self.done = True
+        else:
+            self._start_trial()
+
+    def tick(self):
+        now = time.perf_counter()
+        el = now - self.t_state
+        st = self.env.get_obs()['state']
+        if self.env.fdcc_halt is not None and self.stop_reason is None:
+            self.request_stop(f'FDCC halt: {self.env.fdcc_halt}')
+
+        if self.state == 'prep':
+            pose = URPose(*self.anchor)
+            if el >= self.cfg.prep_s:
+                self._start_trial()
+
+        elif self.state == 'trial':
+            tr = self.trial
+            W = np.asarray(st['filtered_force'], float)
+            f, tq = np.linalg.norm(W[:3]), np.linalg.norm(W[3:])
+            if self.env.pstop_count != self._pstops:
+                self._pstops = self.env.pstop_count
+                self._abort_to_anchor('protective stop')
+                return self.tick()
+            if f > self.cfg.abort_force or tq > self.cfg.abort_torque:
+                self._abort_to_anchor(f'|F| {f:.1f} N |tau| {tq:.2f} Nm')
+                return self.tick()
+            i = int(el * FS)
+            for name, s in tr.phase_start.items():
+                if i >= s and name not in tr.times:
+                    tr.times[name] = self.clock()
+                    if name == 'arm':
+                        self.env.set_gains(K=tr.K, D=tr.D, frame='tool', ramp_s=self.cfg.gain_ramp_s)
+                    elif name == 'play':
+                        tr.K_applied = np.asarray(self.env.imp.K, float).copy()
+                    elif name == 'rest':
+                        self._set_base_gains()
+            if i >= len(tr.targets):
+                tr.times['end'] = self.clock()
+                pose = URPose(*self.anchor)
+                self._next()
+            else:
+                pose = URPose(*tr.targets[i])
+
+        elif self.state == 'return':
+            self._pstops = self.env.pstop_count
+            if self.env.pstopped:
+                self.ret_from = np.asarray(st['actual_pose'], float)
+                self.t_state, el = now, 0.0
+            pose = interpolate(URPose(*self.ret_from), URPose(*self.anchor), min_jerk(min(el / self.cfg.return_s, 1.0)))
+            if el >= self.cfg.return_s + self.cfg.rest_s:
+                if self.stop_reason is not None:
+                    self.done = True
+                else:
+                    self._next()
+        else:
+            pose = URPose(*self.anchor)
+
+        self.last_pose = pose
+        return pose
+
+    def record(self):
+        return dict(anchor=self.anchor.tolist(), demo=self.demo.summary(), t_start=self.t_start,
+                    t_end=self.clock() if self.done else None, stop_reason=self.stop_reason,
+                    trials=[t.record() for t in self.trials])
+
+
+# ---------------------------------------------------------------------- teleop wrapper
+
+class ExcitationReplay(Teleoperation):
+    def __init__(self, args):
+        self.args = args
+        self.rng = np.random.default_rng(args.seed)
+        self.demo = None                    # recording
+        self.session = None
+        self.sessions = []
+        self._last_dpad = (False, False)
+        self._saved = None                  # (feedforward, wrench clamp) to restore
+        super().__init__(args, record_images=args.images)
+
+    def args2metadata(self, args):
+        meta = super().args2metadata(args)
+        meta['replay'] = json.dumps(vars(args))
+        return meta
+
+    def pre_run(self):
+        a = self.args
+        print('============ EXCITATION REPLAY ============')
+        print('Teleop as teleoperation.py. DpadRight: record a demo; DpadRight again: replay it.')
+        print('DpadLeft: stop. Start and end demos in free space, a little above the surface.')
+        print(f'up to {a.trials} trials / {a.session_s:.0f} s per session, conditions {a.conditions}, '
+              f'reference every {a.ref_every}, shift +-{a.shift_mm} mm on {100 * a.shift_frac:.0f}%')
+        print('===========================================')
+
+    def _controller_for_session(self):
+        """Base gains, feedforward off, raised wrench clamp (as excitation_probe.py)."""
+        if self.iface.adaptive_mode:
+            self.iface.adaptive_mode = False
+            self.iface.deactivate_adaptive_mode()
+        if self.stiff_z:
+            self.toggle_stiff_z()
+        imp = self.env.imp
+        K, D = base_gains(self.args, imp.M)
+        self.env.set_gains(K=K, D=D, frame='tool', ramp_s=self.args.gain_ramp_s)
+        if self._saved is None:
+            self._saved = (self.env._feedforward, np.array(imp.p.clamp, float))
+        self.env.set_feedforward(False)
+        imp.p.clamp = np.array(self.args.wrench_clamp, float)
+
+    def _restore_controller(self):
+        self.env.restore_gains()
+        if self._saved is not None:
+            ff, clamp = self._saved
+            self.env.set_feedforward(ff)
+            self.env.imp.p.clamp = clamp
+            self._saved = None
+
+    def get_action(self):
+        st = self.iface.dualsense.state
+        right, left = st.DpadRight, st.DpadLeft
+        press_r, press_l = right and not self._last_dpad[0], left and not self._last_dpad[1]
+        self._last_dpad = (right, left)
+
+        if self.session is not None:
+            if press_l:
+                self.session.request_stop('operator')
+            pose = self.session.tick()
+            if self.session.done:
+                self._end_session()
+            return pose, self.iface.gripper_state, False, 0.
+
+        if self.demo is None and press_r:
+            self._controller_for_session()
+            anchor = np.asarray(self.env.restart_at_target(), float)
+            self.iface.targ_pose = anchor.copy()
+            self.demo = Demo(anchor)
+            print(f'\nreplay: recording demo at {URPose(*anchor)} (DpadRight: replay, DpadLeft: discard)')
+        elif self.demo is not None and (press_r or press_l or len(self.demo) >= self.args.demo_max_s * FS):
+            demo, self.demo = self.demo, None
+            if press_l or len(demo) < self.args.demo_min_s * FS:
+                print('\nreplay: demo discarded' + ('' if press_l else ' (too short)'))
+                self._restore_controller()
+            else:
+                self._start_session(demo)
+                return self.get_action()
+
+        if self.demo is not None and self.iface.adaptive_mode:      # z-force rewrites the target's z
+            self.iface.adaptive_mode = False
+            self.iface.deactivate_adaptive_mode()
+            print('\nreplay: no z-force mode while recording')
+        if self.iface.act.get('toggle_stiff_z') and self.demo is None:
+            self.toggle_stiff_z()
+        return RobotExecution.get_action(self)
+
+    def post_step(self, obs, action):
+        if self.demo is not None:
+            last = self.env.imp.last
+            self.demo.add(action[0], obs['state']['actual_pose'],
+                          last.get('F_c', np.zeros(6)), last.get('xi', np.zeros(6)))
+
+    def _start_session(self, demo):
+        demo.finish(self.args.contact_N)
+        self.session = ReplaySession(self, demo, self.args, self.rng)
+        k = len(self.sessions)
+        path = getattr(self.env, 'epi_path', None)
+        if path is not None:
+            demo.save(Path(path) / f'replay_demo{k}.npz')
+        s = demo.summary()
+        print(f'\nreplay: session {k}: demo {s["duration_s"]:.1f} s, contact {100 * s["contact_frac"]:.0f}%, '
+              f'max |F| {s["F_max"]:.1f} N, normal {np.round(s["normal"], 2).tolist()}')
+
+    def _end_session(self):
+        s = self.session
+        self._restore_controller()
+        self.iface.targ_pose = np.array(s.last_pose, float)
+        self.sessions.append(s.record())
+        self.session = None
+        self.save_replay_log()
+        rec = self.sessions[-1]['trials']
+        print(f'\nreplay: session done, {sum(t["aborted"] is None for t in rec)}/{len(rec)} trials clean. Teleop.')
+
+    def save_replay_log(self):
+        path = getattr(self.env, 'epi_path', None)
+        if path is None:
+            return
+        recs = self.sessions + ([self.session.record()] if self.session is not None else [])
+        tmp = Path(path) / 'replay.json.tmp'
+        tmp.write_text(json.dumps({'config': vars(self.args), 'sessions': recs}, indent=1))
+        os.replace(tmp, Path(path) / 'replay.json')
+
+    def runtime_info(self):
+        if self.session is None and self.demo is None:
+            return super().runtime_info()
+        if self.demo is not None:
+            print(f'replay: recording {len(self.demo) / FS:5.1f} s', end='\r')
+
+    def close(self):
+        if self.session is not None:
+            self.session.stop_reason = self.session.stop_reason or 'exit'
+            self.session.done = True
+            self._end_session()
+        elif self.demo is not None:
+            self._restore_controller()
+        super().close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Demonstrate a motion, then replay it at randomized gains.')
+    parser.add_argument('--path', type=str, default='../data/excitation-replay', help='Base dataset directory')
+    parser.add_argument('--id', type=int, default=None, help='Episode ID (default: next available)')
+    parser.add_argument('-d', '--debug', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--seed', type=int, default=None)
+    parser.add_argument('--note', type=str, default='', help='A text note about this episode (surface, ...)')
+    parser.add_argument('--images', action=argparse.BooleanOptionalAction, default=False)
+    g = parser.add_argument_group('demo')
+    g.add_argument('--demo_min_s', type=float, default=1.0)
+    g.add_argument('--demo_max_s', type=float, default=15.0, help='recording stops here and the replay starts')
+    g.add_argument('--contact_N', type=float, default=3.0, help='|F_c| above this = in contact (the normal)')
+    g = parser.add_argument_group('trials')
+    g.add_argument('--trials', type=int, default=200, help='max trials per session')
+    g.add_argument('--session_s', type=float, default=600.0, help='no new trial after this long')
+    g.add_argument('--conditions', nargs='+', default=['raw', 'invlaw'], choices=['raw', 'invlaw'])
+    g.add_argument('--ref_every', type=int, default=8, help='every n-th trial at the toml gains, raw, no shift; 0 = none')
+    g.add_argument('--k_lin', type=float, nargs=2, default=[100., 3000.], help='K range [N/m], log-uniform')
+    g.add_argument('--k_rot', type=float, nargs=2, default=[3., 100.], help='K range [Nm/rad], log-uniform')
+    g.add_argument('--iso_frac', type=float, default=0.3, help='fraction of trials with K equal on each half')
+    g.add_argument('--zeta', type=float, nargs=2, default=[0.7, 8.0], help='damping ratio range, log-uniform')
+    g.add_argument('--shift_frac', type=float, default=0.6, help='fraction of trials with a geometry shift')
+    g.add_argument('--shift_mm', type=float, default=4.0, help='shift along the contact normal, uniform +-')
+    g.add_argument('--budget', type=float, nargs=2, default=[25., 2.0],
+                   help='[N, Nm] raw: max |K xi_demo|; invlaw: max |F_demo| + K_n |delta|')
+    g = parser.add_argument_group('timing and safety')
+    g.add_argument('--prep_s', type=float, default=0.6)
+    g.add_argument('--settle_s', type=float, default=0.8, help='hold at the anchor at the base gains')
+    g.add_argument('--base_k', type=float, nargs=2, default=[1500., 50.],
+                   help='[N/m, Nm/rad] base gains: demo recording, hold between trials, reference trials')
+    g.add_argument('--base_zeta', type=float, default=1.0)
+    g.add_argument('--gain_ramp_s', type=float, default=0.3)
+    g.add_argument('--ramp_s', type=float, default=0.5, help='min-jerk anchor <-> the play\'s start / end')
+    g.add_argument('--rest_s', type=float, default=0.8, help='at the base gains, after the ramp out')
+    g.add_argument('--return_s', type=float, default=1.5, help='min-jerk back to the anchor after an abort')
+    g.add_argument('--wrench_clamp', type=float, nargs=2, default=[60., 6.])
+    g.add_argument('--abort_force', type=float, default=35.0, help='[N], filtered')
+    g.add_argument('--abort_torque', type=float, default=3.0, help='[Nm], filtered, about the flange')
+    args = parser.parse_args()
+
+    if args.id is None and not args.debug:
+        indices = [int(d.removeprefix('episode')) for d in os.listdir(args.path)
+                   if d.startswith('episode') and d.removeprefix('episode').isdigit()] if os.path.exists(args.path) else []
+        args.id = max(indices, default=0) + 1
+        print(f'Auto-selected episode ID: {args.id}')
+    ExcitationReplay(args).run()
+
+
+if __name__ == '__main__':
+    main()
