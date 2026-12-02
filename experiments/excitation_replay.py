@@ -31,8 +31,10 @@ and with the F/T bias drifting to 2-3 N at rest that offset ratcheted up trial a
 abort). Every --zero_ft_every-th trial then re-zeros the F/T sensor at the anchor (free
 space, at rest, checked) before the gains change; the demo is recorded on a fresh zero too.
 Then switch to the trial's gains (K log-uniform per TCP axis or isotropic, zeta log-uniform,
-D = 2 zeta sqrt(M K)) while still at rest in free space, play, min-jerk back to the anchor,
-base gains again for the rest. The
+D = 2 zeta sqrt(M K)) while still at rest in free space, ramp (min-jerk) to the play's
+start, play, back to the base gains and ramp to the anchor, rest. The ramps last at least
+--ramp_s and long enough for a peak speed under --ramp_speed (a slide ends far from where
+it began). The
 target played is, by --conditions (drawn per trial):
     raw     the demo's target, moved by delta
     invlaw  the demo's arm path p with the law inverted for the new gains:
@@ -53,7 +55,7 @@ Force budgets (the abort below catches the rest, but the filtered force it reads
 axis until max |K xi_demo| <= --budget; 'invlaw' holds F_demo, and delta adds about K_n delta,
 so |delta| <= (budget - max |F_demo|) / K_n. Both logged.
 A trial aborts above --abort_force / --abort_torque or on a protective stop: target to the
-arm, toml gains, min-jerk back to the anchor, next trial (as excitation_probe.py).
+arm, base gains, min-jerk back to the anchor (as the ramps), next trial.
 
 A demo whose peak |F_c| is above --demo_max_F is discarded: the invlaw shift room is
 budget - F_max (episode000001's 32.5 N demo clipped every shift to 0), and a demo near the
@@ -116,6 +118,20 @@ def zero_ft_blocker(st, anchor, max_N, max_mm):
         if d > max_mm:
             return f'{d:.1f} mm from the anchor'
     return None
+
+
+def ramp_time(a, b, cfg, base_s=None):
+    """
+    Duration of a min-jerk move a -> b (UR poses) whose peak speed (1.875x the mean) stays
+    under --ramp_speed. A fixed 0.5 s took a slide's 155 mm end back to the anchor at a
+    ~580 mm/s peak: the leash held the target to 80 mm/s, the arm got back ~2 s late, and the
+    next trial switched gains while it was still moving (episode000003, 90% of trials).
+    """
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d_lin = np.linalg.norm(b[:3] - a[:3])
+    d_ang = np.linalg.norm((R.from_rotvec(a[3:]).inv() * R.from_rotvec(b[3:])).as_rotvec())
+    return max(cfg.ramp_s if base_s is None else base_s,
+               1.875 * d_lin / cfg.ramp_speed[0], 1.875 * d_ang / cfg.ramp_speed[1])
 
 
 def body_twist_acc(pose, win=9):
@@ -238,10 +254,9 @@ class Trial:
         n = lambda s: max(int(s * FS), 1)
         anchor = demo.anchor
         start, end = tgt[0], tgt[-1]
-        ramp_in = [interpolate(URPose(*anchor), URPose(*start), min_jerk(i / max(n(cfg.ramp_s) - 1, 1)))
-                   for i in range(n(cfg.ramp_s))]
-        ramp_out = [interpolate(URPose(*end), URPose(*anchor), min_jerk(i / max(n(cfg.ramp_s) - 1, 1)))
-                    for i in range(n(cfg.ramp_s))]
+        ramp = lambda a, b: [interpolate(URPose(*a), URPose(*b), min_jerk(i / max(m - 1, 1)))
+                             for m in [n(ramp_time(a, b, cfg))] for i in range(m)]
+        ramp_in, ramp_out = ramp(anchor, start), ramp(end, anchor)
         self.zero = cfg.zero_ft_every > 0 and idx % cfg.zero_ft_every == 0
         parts = [('settle', np.repeat(anchor[None], n(cfg.settle_s), 0))]
         if self.zero:
@@ -309,8 +324,9 @@ class ReplaySession:
             tr.aborted, tr.times['abort'] = why, self.clock()
             print(f'\nreplay: trial {tr.idx} aborted: {why}')
         self.env.reanchor()
-        self.env.restore_gains()
+        self._set_base_gains()      # the toml gains (D/K ~3 s) lagged the return by seconds
         self.ret_from = np.asarray(self.env.get_obs()['state']['actual_pose'], float)
+        self.ret_s = ramp_time(self.ret_from, self.anchor, self.cfg, self.cfg.return_s)
         self.state, self.t_state = 'return', time.perf_counter()
 
     def _start_trial(self):
@@ -364,7 +380,9 @@ class ReplaySession:
                     tr.times[name] = self.clock()
                     if name == 'settle':
                         tr.hold_cleared = hold_vec(self.env.imp)
-                        self.env.reanchor()     # drops the hold; the leash walks the target back
+                        h = np.asarray(tr.hold_cleared)
+                        if np.linalg.norm(h[:3]) > 2e-4 or np.linalg.norm(h[3:]) > np.radians(0.2):
+                            self.env.reanchor()     # drops the hold; the leash walks the target back
                     elif name == 'zero':
                         why = zero_ft_blocker(st, self.anchor, self.cfg.zero_max_N, self.cfg.zero_max_mm)
                         if why is None:
@@ -377,7 +395,9 @@ class ReplaySession:
                     elif name == 'play':
                         tr.K_applied = np.asarray(self.env.imp.K, float).copy()
                         tr.hold_play = hold_vec(self.env.imp)
-                    elif name == 'rest':
+                    elif name == 'ramp_out':
+                        # back at the base gains: a soft, overdamped trial (D/K up to ~6 s)
+                        # dragged far behind the way home and arrived late
                         self._set_base_gains()
             if i >= len(tr.targets):
                 tr.times['end'] = self.clock()
@@ -390,9 +410,10 @@ class ReplaySession:
             self._pstops = self.env.pstop_count
             if self.env.pstopped:
                 self.ret_from = np.asarray(st['actual_pose'], float)
+                self.ret_s = ramp_time(self.ret_from, self.anchor, self.cfg, self.cfg.return_s)
                 self.t_state, el = now, 0.0
-            pose = interpolate(URPose(*self.ret_from), URPose(*self.anchor), min_jerk(min(el / self.cfg.return_s, 1.0)))
-            if el >= self.cfg.return_s + self.cfg.rest_s:
+            pose = interpolate(URPose(*self.ret_from), URPose(*self.anchor), min_jerk(min(el / self.ret_s, 1.0)))
+            if el >= self.ret_s + self.cfg.rest_s:
                 if self.stop_reason is not None:
                     self.done = True
                 else:
@@ -584,10 +605,11 @@ def main():
     g.add_argument('--demo_max_F', type=float, default=20.0,
                    help='[N] discard a demo whose peak |F_c| is above this (0 = keep all)')
     g = parser.add_argument_group('trials')
-    g.add_argument('--trials', type=int, default=200, help='max trials per session')
+    g.add_argument('--trials', type=int, default=30,
+                   help='max trials per session: many short sessions over different demos beat one long one')
     g.add_argument('--session_s', type=float, default=900.0, help='no new trial after this long')
     g.add_argument('--conditions', nargs='+', default=['raw', 'invlaw'], choices=['raw', 'invlaw'])
-    g.add_argument('--ref_every', type=int, default=8, help='every n-th trial at the toml gains, raw, no shift; 0 = none')
+    g.add_argument('--ref_every', type=int, default=8, help='every n-th trial at the base gains, raw, no shift; 0 = none')
     g.add_argument('--k_lin', type=float, nargs=2, default=[100., 3000.], help='K range [N/m], log-uniform')
     g.add_argument('--k_rot', type=float, nargs=2, default=[3., 100.], help='K range [Nm/rad], log-uniform')
     g.add_argument('--iso_frac', type=float, default=0.3, help='fraction of trials with K equal on each half')
@@ -603,9 +625,11 @@ def main():
                    help='[N/m, Nm/rad] base gains: demo recording, hold between trials, reference trials')
     g.add_argument('--base_zeta', type=float, default=1.0)
     g.add_argument('--gain_ramp_s', type=float, default=0.3)
-    g.add_argument('--ramp_s', type=float, default=0.5, help='min-jerk anchor <-> the play\'s start / end')
+    g.add_argument('--ramp_s', type=float, default=0.5, help='shortest min-jerk anchor <-> the play\'s start / end')
+    g.add_argument('--ramp_speed', type=float, nargs=2, default=[0.05, 0.5],
+                   help='[m/s, rad/s] peak speed of those ramps and of the abort return (the leash caps 0.08 m/s)')
     g.add_argument('--rest_s', type=float, default=0.8, help='at the base gains, after the ramp out')
-    g.add_argument('--return_s', type=float, default=1.5, help='min-jerk back to the anchor after an abort')
+    g.add_argument('--return_s', type=float, default=1.5, help='shortest min-jerk back to the anchor after an abort')
     g.add_argument('--zero_ft_every', type=int, default=8,
                    help='re-zero the F/T sensor at the anchor before every n-th trial (with the reference); 0 = never')
     g.add_argument('--zero_s', type=float, default=0.8, help='hold at the anchor after a zero request')
