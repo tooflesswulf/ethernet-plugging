@@ -11,7 +11,7 @@ from robot.interface import DualSenseInterface
 from agent.model.policy import DiffusionPolicy
 from agent.utils.utils import resize_image
 from agent.dataset.sequence import target_offset
-from robot.interrupt_sequence import InterruptSequence
+from robot.interrupt_sequence import InterruptSequence, interrupt  # noqa: F401 (re-exported)
 
 
 # Maps a dataset.h5 observation field (the names used in policy.obs_fields, see
@@ -143,11 +143,6 @@ def apply_gains(env: Env, log_gains: dict, ramp_s=None):
         return
     env.set_gains(frame='base', ramp_s=ramp_s,
                   **{GAIN_KWARGS[k]: 10 ** np.asarray(v, float) for k, v in log_gains.items()})
-
-
-def interrupt(rexec):
-    """The active InterruptSequence on `rexec`, installing one if needed."""
-    return InterruptSequence.current(rexec)
 
 
 class SquarePressed(RuntimeError):

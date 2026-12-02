@@ -452,3 +452,8 @@ class TeleopStep(Step):
             return None
         return (URPose(*self.iface.target_pose), self.iface.gripper_state,
                 self.iface.adaptive_mode, self.iface.target_zforce)
+
+
+def interrupt(rexec):
+    """The active InterruptSequence on `rexec`, installing one if needed."""
+    return InterruptSequence.current(rexec)

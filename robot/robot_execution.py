@@ -1,7 +1,12 @@
 from robot.env import Env, URPose, GRIP_OPEN
 from robot import interface
+import gc
 import threading
+import time
 import cv2
+
+# Seconds between gc.freeze() calls in run(); see there.
+GC_FREEZE_EVERY_S = 1.0
 
 
 class RobotExecution:
@@ -79,8 +84,21 @@ class RobotExecution:
 
     def run(self):
         self.pre_run()
+        # A collection holds the GIL, so it stalls the 500 Hz control thread too, while the UR
+        # keeps executing the last speedL open loop (measured: up to 0.5 s in teleop, 1.5 s in
+        # the probe, growing with episode length). Two causes: everything imported/loaded so far
+        # (torch alone is ~0.5M tracked objects), and the env's per-tick log rows, which are
+        # namedtuple subclasses and so never untracked. Freeze everything now, and again every
+        # GC_FREEZE_EVERY_S, so the collector only ever sees the last second's objects. Cyclic
+        # garbage made during the run is kept until unfreeze() after close(). No gc.collect()
+        # first: env's threads are already running the arm, and it would be the stall itself.
+        gc.freeze()
+        t_freeze = time.perf_counter()
         while not self.stop_event.is_set():
             self.env.init_period()
+            if time.perf_counter() - t_freeze > GC_FREEZE_EVERY_S:
+                gc.freeze()
+                t_freeze = time.perf_counter()
 
             # ========================================================
             # Read joystick input
@@ -116,6 +134,7 @@ class RobotExecution:
         self.stop()
         self.env.stop_flag = True
         self.close()
+        gc.unfreeze()       # robot stopped and data saved: let the collector have it all back
 
     def stop(self):
         self.stop_event.set()

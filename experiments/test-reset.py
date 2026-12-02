@@ -1,5 +1,5 @@
 from agent.eval.eval_realtime import EvalRealtimeChunking
-from agent.utils.robot_utils import interrupt
+from robot.interrupt_sequence import interrupt     # not agent.utils.robot_utils: that imports torch
 from collections import deque
 import numpy as np
 import argparse

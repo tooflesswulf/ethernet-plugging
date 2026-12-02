@@ -1,4 +1,4 @@
-from agent.utils.robot_utils import interrupt
+from robot.interrupt_sequence import interrupt     # not agent.utils.robot_utils: that imports torch
 from robot import robot_execution
 from robot.env import URPose, GRIP_OPEN, GRIP_CLOSED
 import argparse
