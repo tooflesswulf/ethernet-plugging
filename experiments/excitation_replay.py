@@ -254,6 +254,10 @@ class Trial:
             # so --m_lin 15 15 leaves every other draw as before
             if cfg.m_lin[0] != cfg.m_lin[1]:
                 M[:3] = np.exp(r.uniform(*np.log(cfg.m_lin)))
+            # rotational inertia, drawn independently of M[:3] (ep 6: the ~30 Hz linear ringing
+            # starts when the demo rotates); --m_rot 0.6 0.6 leaves the draws as before
+            if cfg.m_rot[0] != cfg.m_rot[1]:
+                M[3:] = np.exp(r.uniform(*np.log(cfg.m_rot)))
             K = np.empty(6)
             iso = r.random() < cfg.iso_frac
             for sl, (lo, hi) in ((slice(0, 3), cfg.k_lin), (slice(3, 6), cfg.k_rot)):
@@ -420,7 +424,7 @@ class ReplaySession:
         self._V_hist = []
         self.state, self.t_state = 'trial', time.perf_counter()
         Ks = ' '.join(f'{k:.0f}' for k in tr.K)
-        Ms = f'  M {tr.M[0]:.1f}' if tr.M[0] != self.M[0] else ''
+        Ms = f'  M {tr.M[0]:.1f} / {tr.M[3]:.2f}' if (tr.M[0], tr.M[3]) != (self.M[0], self.M[3]) else ''
         tag = 'REFERENCE' if tr.reference else f'{tr.condition:6s} zeta {tr.zeta:.2f}'
         if tr.invlaw_fallback is not None:
             tag += ' (invlaw not playable)'
@@ -749,7 +753,10 @@ def main():
     g.add_argument('--k_rot', type=float, nargs=2, default=[3., 100.], help='K range [Nm/rad], log-uniform')
     g.add_argument('--iso_frac', type=float, default=0.3, help='fraction of trials with K equal on each half')
     g.add_argument('--m_lin', type=float, nargs=2, default=[15., 15.],
-                   help='virtual mass range [kg] (linear half), log-uniform; 15 15 = fixed. Rotation stays at the base')
+                   help='virtual mass range [kg] (linear half), log-uniform; 15 15 = fixed')
+    g.add_argument('--m_rot', type=float, nargs=2, default=[0.6, 0.6],
+                   help='virtual inertia range [kg m^2] (rotational half), log-uniform, independent of --m_lin; '
+                        '0.6 0.6 = fixed')
     g.add_argument('--ring_abort', type=float, default=5.0,
                    help='[mm/s] abort a trial when the commanded velocity rings above this (0.3 s rms, high-pass); 0 = off')
     g.add_argument('--zeta', type=float, nargs=2, default=[0.7, 8.0], help='damping ratio range, log-uniform')
