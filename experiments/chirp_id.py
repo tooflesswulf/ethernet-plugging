@@ -23,6 +23,8 @@ V rings (--ring_abort mm/s, as the replays) or |F_c| / |tau_c| exceed --abort_F 
     # teleop near the demo's anchor, DpadRight starts, DpadLeft stops, Square exits
     python experiments/chirp_id.py --note "chirp id at ep7 poses"
     python experiments/chirp_id.py --analyze ../data/excitation-replay/episode0000NN
+    # at any free-space pose: teleop there, DpadRight; only z light, x / y held at 15
+    python experiments/chirp_id.py --here --poses 0 --axes z --light_axes z --M 10 7
 """
 from pathlib import Path
 import argparse
@@ -104,7 +106,9 @@ class ChirpSession:
         return time.time() - self.env.t0
 
     def _set_M(self, M_lin):
-        M = np.r_[[M_lin] * 3, [0.6] * 3]
+        M = np.r_[[15.0] * 3, [0.6] * 3]                 # axes not in --light_axes stay at 15
+        for ax in self.cfg.light_axes:
+            M['xyz'.index(ax)] = M_lin
         K, D = base_gains(self.cfg, M)
         self.env.set_gains(K=K, D=D, M=M, frame='tool', ramp_s=self.cfg.gain_ramp_s)
 
@@ -201,8 +205,12 @@ class ChirpApp(ExcitationReplay):
         print('============ CHIRP ID (throwaway) ============')
         print(f'poses {a.poses} s into {a.source} demo {a.demo_session}, M {a.M}, axes {a.axes}, '
               f'{a.f0}-{a.f1} Hz over {a.T} s, a {a.a_lin} m/s^2 / {a.a_ang} rad/s^2')
-        print(f'teleop within {a.max_start_mm:.0f} mm / {a.max_start_deg:.0f} deg of the anchor '
-              f'{np.round(self.anchor_src[:3] * 1e3)} mm, in free space, then DpadRight. DpadLeft stops.')
+        if a.here:
+            print('--here: teleop to the pose to chirp, in free space, then DpadRight. DpadLeft stops.')
+        else:
+            print(f'teleop within {a.max_start_mm:.0f} mm / {a.max_start_deg:.0f} deg of the anchor '
+                  f'{np.round(self.anchor_src[:3] * 1e3)} mm, in free space, then DpadRight. DpadLeft stops.')
+        print(f'light axes {a.light_axes} at M {a.M}, the other linear axes at 15')
         print('==============================================')
 
     def _steps(self):
@@ -227,13 +235,16 @@ class ChirpApp(ExcitationReplay):
         a = self.anchor_src
         d_mm = 1e3 * np.linalg.norm(p[:3] - a[:3])
         d_deg = np.degrees(np.linalg.norm((R.from_rotvec(p[3:]).inv() * R.from_rotvec(a[3:])).as_rotvec()))
-        if d_mm > self.args.max_start_mm or d_deg > self.args.max_start_deg:
+        if self.args.here:                      # chirp where the operator left the arm
+            self.anchor_src = p.copy()
+            self.pose_of = lambda t, p=p.copy(): p.copy()
+        elif d_mm > self.args.max_start_mm or d_deg > self.args.max_start_deg:
             print(f'\nchirp: {d_mm:.0f} mm / {d_deg:.0f} deg from the anchor: teleop closer first')
             return
         if self.injector is None:
             self.injector = Injector(self.env)
         self._controller_for_session()
-        steps = [dict(kind='move', a=p, b=a)] + self._steps()
+        steps = [dict(kind='move', a=p, b=self.anchor_src)] + self._steps()
         self.chirp = ChirpSession(self, steps)
         n = sum(s['kind'] == 'chirp' for s in steps)
         print(f'\nchirp: started, {n} chirps, ~{(n * (self.args.T + self.args.gap)) / 60:.1f} min of chirping')
@@ -362,6 +373,10 @@ def main():
     p.add_argument('--poses', type=float, nargs='+', default=[0.0, 17.0, 17.5], help='[s] into the demo; 0 = anchor')
     p.add_argument('--M', type=float, nargs='+', default=[15.0], help='[kg] linear virtual mass(es) per pose')
     p.add_argument('--axes', nargs='+', default=list(AXES), choices=AXES)
+    p.add_argument('--light_axes', nargs='+', default=['x', 'y', 'z'], choices=['x', 'y', 'z'],
+                   help='linear axes that get --M; the others stay at 15 kg')
+    p.add_argument('--here', action='store_true',
+                   help='chirp at the pose the arm is in at DpadRight (no anchor check); needs --poses 0')
     p.add_argument('--reps', type=int, default=1)
     p.add_argument('--f0', type=float, default=5.0)
     p.add_argument('--f1', type=float, default=60.0)
@@ -382,6 +397,8 @@ def main():
         return
     if max(a.a_lin, a.a_ang) >= 2.0:
         sys.exit('keep --a_lin / --a_ang under speedL\'s 2 m/s^2 (rad/s^2) acceleration argument')
+    if a.here and a.poses != [0.0]:
+        sys.exit('--here chirps at one pose: pass --poses 0')
     if min(a.M) < 4.0:
         sys.exit('M < 4 kg rang near the anchor in episode000008: not for a chirp')
 
