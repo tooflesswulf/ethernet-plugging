@@ -25,7 +25,7 @@ GRIP_CLOSED = 1
 GRIP_MOVING = -1
 
 
-class RobotObs(namedtuple('RobotObs', ('time', 'actual_pose', 'actual_force', 'filtered_force'))):
+class RobotObs(namedtuple('RobotObs', ('time', 'actual_pose', 'actual_force', 'filtered_force', 'actual_q', 'actual_qd'))):
     pass
 
 
@@ -750,7 +750,8 @@ class Env:
             t_obs = time.time() - self.t0
             self.robot_obs.append(RobotObs(time=t_obs,
                                   actual_pose=actual_pose, actual_force=actual_force,
-                                  filtered_force=filtered_force))
+                                  filtered_force=filtered_force,
+                                  actual_q=self.recv.getActualQ(), actual_qd=self.recv.getActualQd()))
 
             des_pose = self.des_pose
             des_gripper_state = self.des_gripper_state
@@ -1022,6 +1023,8 @@ class Env:
             f.create_dataset('robot_obs/actual_pose', data=[obs.actual_pose for obs in self.robot_obs])
             f.create_dataset('robot_obs/actual_force', data=[obs.actual_force for obs in self.robot_obs])
             f.create_dataset('robot_obs/filtered_force', data=[obs.filtered_force for obs in self.robot_obs])
+            f.create_dataset('robot_obs/actual_q', data=[obs.actual_q for obs in self.robot_obs])     # [rad], base..wrist 3
+            f.create_dataset('robot_obs/actual_qd', data=[obs.actual_qd for obs in self.robot_obs])   # [rad/s]
 
             f.create_dataset('gripper_obs/time', data=[obs.time for obs in self.gripper_obs])
             f.create_dataset('gripper_obs/gripper_width', data=[obs.gripper_width for obs in self.gripper_obs])
