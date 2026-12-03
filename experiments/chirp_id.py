@@ -320,7 +320,8 @@ def analyze(ep, bands):
                 _, Pxx = welch(u, fs=fs, nperseg=512)
                 _, C = coherence(u, y, fs=fs, nperseg=512)
                 H = Pxy / np.maximum(Pxx, 1e-30)
-                ok = (fq >= s['f0']) & (fq <= s['f1'])
+                f_end = s['f0'] * (s['f1'] / s['f0']) ** (min(g[-1] - s['t0'], s['T']) / s['T'])
+                ok = (fq >= s['f0']) & (fq <= f_end)       # an aborted chirp never reached the rest
                 # force per injected ACCELERATION (kg or kg m): |H_v->y| * ... a = 2 pi f v
                 G = np.abs(H) / (2 * np.pi * np.maximum(fq, 1e-9))
                 pk = ok & (fq >= bands[0]) & (fq <= bands[1]) & (C > 0.5)
@@ -330,7 +331,7 @@ def analyze(ep, bands):
                            G_pk=G[pk].max() if pk.any() else np.nan, coh=C[ok].mean())
                 for b in (8, 15, 22, 27, 31, 36, 45):
                     i = np.argmin(np.abs(fq - b))
-                    row[f'{b}Hz'] = G[i] if C[i] > 0.3 else np.nan
+                    row[f'{b}Hz'] = G[i] if C[i] > 0.3 and ok[i] else np.nan
                 rows.append(row)
     import pandas as pd
     df = pd.DataFrame(rows)

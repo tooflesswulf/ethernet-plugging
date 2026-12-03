@@ -18,9 +18,9 @@ Why comp (episode000008): the raw F/T reads the tool's own acceleration as F ~ -
 force loop carries ~m_payload / M of gain; the notch only moved the ringing (27 -> 23 Hz at M 4.4).
 The commanded acceleration (diff of imp.step's output twist) is used, not the measured one: the
 encoder pose's second difference is ~2.5 m/s^2 rms after the 30 Hz low-pass (~4 N at 1.55 kg,
-over the 1.5 N deadband), the command's is ~0.04. N is the command -> F/T delay: in episode000008
--F follows the commanded acceleration by 8 cycles (16 ms) at 15-35 Hz, 9 (18 ms) at 8-25 Hz,
-r 0.3-0.4 (the rest of the F/T's motion is the arm's own, uncommanded). A toy loop (fake arm with
+over the 1.5 N deadband), the command's is ~0.04. N was picked from an apparent 16 ms command -> F/T
+lag in episode000008 that turned out to be the controller reacting to F (anti-phase of a ~28 Hz
+oscillation), not a plant delay; see the handoff doc (ep 10). A toy loop (fake arm with
 a 30 Hz mode) rang less with N at or above the true delay and MORE than no comp with N below it. The compensating mass is capped at --comp_max_frac x
 the trial's linear M: comp feeds the command's own acceleration back with gain m / M, which
 must stay under 1 if the cancellation is off.
