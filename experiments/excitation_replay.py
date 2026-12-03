@@ -727,8 +727,9 @@ class ExcitationReplay(Teleoperation):
         super().close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Demonstrate a motion, then replay it at randomized gains.')
+def make_parser(description='Demonstrate a motion, then replay it at randomized gains.'):
+    """The replay's options (m_ab.py adds its own to this)."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--path', type=str, default='../data/excitation-replay', help='Base dataset directory')
     parser.add_argument('--id', type=int, default=None, help='Episode ID (default: next available)')
     parser.add_argument('-d', '--debug', action=argparse.BooleanOptionalAction, default=False)
@@ -790,7 +791,11 @@ def main():
     g.add_argument('--wrench_clamp', type=float, nargs=2, default=[60., 6.])
     g.add_argument('--abort_force', type=float, default=35.0, help='[N], filtered')
     g.add_argument('--abort_torque', type=float, default=3.0, help='[Nm], filtered, about the flange')
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = make_parser().parse_args()
 
     if args.id is None and not args.debug:
         indices = [int(d.removeprefix('episode')) for d in os.listdir(args.path)
