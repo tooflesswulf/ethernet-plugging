@@ -128,7 +128,7 @@ class PrimitiveTeleop(Teleoperation):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Teleoperation through the intent vocabulary (primitive prototypes)')
-    parser.add_argument('--path', type=str, default='../data/primitive-teleop', help='Base dataset directory')
+    parser.add_argument('--path', type=str, default='../dataset/ethernet-primitive', help='Base dataset directory')
     parser.add_argument('--id', type=int, default=None, help='Episode ID (default: next available)')
     parser.add_argument('-d', '--debug', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--setpoint', type=float, default=DEFAULT_SETPOINT_N,
