@@ -8,6 +8,9 @@ only stores small metadata (episode lengths, etc.) plus a mapping back to the
 source files. This means the output is NOT standalone: the source dataset
 directories must stay where they are for the output to remain readable.
 
+Operator-intent fields (scripts/intent_dataset.py: intent, intent_label, contact) are stitched
+when every source has them; their name lists (metadata attrs) must then agree across sources.
+
 Example -- first 50 episodes of A followed by the last 25 episodes of B:
     python scripts/concat_datasets.py \\
         --source /data/ethernet_plug_v3_dataset 0:50 \\
@@ -23,6 +26,11 @@ import numpy as np
 STITCHED_FIELDS = ['pose', 'force', 'gripper_width', 'gripper_force']
 # Only logged by the impedance (FDCC) env; stitched when every source has them.
 OPTIONAL_STITCHED_FIELDS = ['target_pose', 'stiffness', 'damping', 'mass']
+# scripts/intent_dataset.py: per-frame fields and the metadata attrs that give them meaning
+INTENT_FIELDS = ['intent', 'intent_label', 'contact']
+INTENT_NAME_ATTRS = ['intent_names', 'intent_label_names']       # must agree across sources
+INTENT_INFO_ATTRS = ['intent_labeller', 'intent_labeller_md5']   # which labeller made them
+OPTIONAL_STITCHED_FIELDS += INTENT_FIELDS
 GRIP_RANGE_ATTR = 'grip_width_range'   # agent/dataset/sequence.py
 
 
@@ -69,6 +77,8 @@ def write_metadata(h5group: h5py.Group, data: dict):
     for key, value in data.items():
         if isinstance(value, dict):
             write_metadata(h5group.create_group(key), value)
+        elif value.dtype.kind == 'O':      # strings (e.g. split_dataset.py's metadata/source) read back as bytes objects
+            h5group.create_dataset(key, data=value, dtype=h5py.string_dtype())
         else:
             h5group.create_dataset(key, data=value)
 
@@ -98,6 +108,7 @@ class SourceInfo:
     metadata: dict
     framerate: float | None
     grip_range: np.ndarray  # [min, max] gripper width of the whole source, not just its range
+    intent_attrs: dict      # INTENT_NAME_ATTRS + INTENT_INFO_ATTRS present in its metadata
 
     @property
     def n_episodes(self):
@@ -131,9 +142,11 @@ def inspect_source(dataset_dir: str, ep_slice: slice) -> SourceInfo:
         else:
             widths = f['gripper_width'][:]
             grip_range = np.array([widths.min(), widths.max()], dtype=float)
+        intent_attrs = {k: f['metadata'].attrs[k] for k in INTENT_NAME_ATTRS + INTENT_INFO_ATTRS
+                        if k in f['metadata'].attrs}
 
     return SourceInfo(dataset_dir, h5_path, start_ep, stop_ep, time_start, time_stop,
-                       field_shapes, field_dtypes, images_stored_as, metadata, framerate, grip_range)
+                       field_shapes, field_dtypes, images_stored_as, metadata, framerate, grip_range, intent_attrs)
 
 
 def stitched_fields(sources: list[SourceInfo]) -> list[str]:
@@ -172,6 +185,24 @@ def check_consistent(sources: list[SourceInfo], fields: list[str]):
 
         if first.framerate is not None and s.framerate != first.framerate:
             raise ValueError(f"framerate mismatch: {s.dataset_dir} has {s.framerate}, expected {first.framerate}")
+
+        if 'intent' in fields:
+            for k in INTENT_NAME_ATTRS:
+                if list(s.intent_attrs.get(k, [])) != list(first.intent_attrs.get(k, [])):
+                    raise ValueError(f"{k} mismatch: {s.dataset_dir} indexes intents differently from "
+                                     f"{first.dataset_dir} (rebuild both with scripts/intent_dataset.py)")
+
+
+def intent_attrs(sources: list[SourceInfo]) -> dict:
+    """Metadata attrs for the intent fields: the (shared) name lists, and the labeller(s) that made them."""
+    out = {k: sources[0].intent_attrs[k] for k in INTENT_NAME_ATTRS if k in sources[0].intent_attrs}
+    for k in INTENT_INFO_ATTRS:
+        vals = list(dict.fromkeys(str(s.intent_attrs[k]) for s in sources if k in s.intent_attrs))
+        if len(vals) > 1:
+            print(f"Warning: sources were labelled by different labellers ({k}: {', '.join(vals)})")
+        if vals:
+            out[k] = ','.join(vals)
+    return out
 
 
 def prune_metadata(d: dict, keep: set[str], prefix: str = '') -> dict:
@@ -258,6 +289,9 @@ def concat_datasets(sources: list[SourceInfo], out_dir: pathlib.Path):
         # gripper label threshold range (agent/dataset/sequence.py): the union of the sources'
         meta_group.attrs[GRIP_RANGE_ATTR] = [min(s.grip_range[0] for s in sources),
                                              max(s.grip_range[1] for s in sources)]
+        if 'intent' in fields:
+            for k, v in intent_attrs(sources).items():
+                meta_group.attrs[k] = v
 
 
 if __name__ == '__main__':

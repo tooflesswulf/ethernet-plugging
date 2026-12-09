@@ -24,6 +24,10 @@ episodes without the scripted markers (e.g. DAgger rollouts from
 teleoperation_rl.py) are skipped with a warning. --phases insert writes only the insert
 dataset (the pickups of policy rollouts are no demonstrations).
 
+--intents <dir> also carries the operator-intent fields (intent, intent_label, contact) and their
+name attrs from a dataset made by scripts/intent_dataset.py over the same sources: its episodes
+are found by metadata/source (<raw dir name>/<episode dir name>) and checked by frame count.
+
 Example:
     python scripts/split_dataset.py \\
         --source ../data/ethernet-impedance-v2 --source ../data/ethernet-impedance-v3 \\
@@ -43,6 +47,9 @@ GRIP_OPEN = 0          # robot/env.py: commands/des_gripper
 SCRIPTED_K = 2999.     # fdcc.toml [scripted] stiffness is 3000 N/m; teleop runs at 300
 PHASES = ('pickup', 'insert')
 GRIP_RANGE_ATTR = 'grip_width_range'   # agent/dataset/sequence.py
+# scripts/intent_dataset.py: per-frame fields and the metadata attrs that give them meaning
+INTENT_FIELDS = ['intent', 'intent_label', 'contact']
+INTENT_ATTRS = ['intent_names', 'intent_label_names', 'intent_labeller', 'intent_labeller_md5']
 
 
 def grip_width_range(f: h5py.File) -> np.ndarray:
@@ -111,6 +118,17 @@ def phases_json_segments(ep_dir: pathlib.Path) -> Segments:
     return Segments(float(phases['pickup']['t_end']), t0, float(opens[0]) if len(opens) else t1, float(t_final))
 
 
+def load_intents(intent_dir: pathlib.Path):
+    """An intent dataset (scripts/intent_dataset.py): its INTENT_FIELDS, the frame slice of each
+    episode by '<raw dir name>/<episode dir name>', and its INTENT_ATTRS."""
+    with h5py.File(intent_dir / 'dataset.h5', 'r') as f:
+        data = {k: f[k][:] for k in INTENT_FIELDS}
+        offsets = np.r_[0, np.cumsum(f['metadata/length'][:])]
+        names = [s.decode() for s in f['metadata/source'][:]]
+        attrs = {k: f['metadata'].attrs[k] for k in INTENT_ATTRS}
+    return data, {n: slice(offsets[i], offsets[i + 1]) for i, n in enumerate(names)}, attrs
+
+
 def phase_windows(seg: Segments, margin: float) -> dict:
     """Time window [t0, t1) of each phase. `margin` skips the gain ramp after transport."""
     return {'pickup': (0., seg.t_down),
@@ -118,13 +136,16 @@ def phase_windows(seg: Segments, margin: float) -> dict:
 
 
 def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: float,
-          max_transport_s: float, grip_open_mm: float, force: bool, phases=PHASES, grip_stats=None):
+          max_transport_s: float, grip_open_mm: float, force: bool, phases=PHASES, grip_stats=None,
+          intent_dir=None):
     outs = {p: out_prefix.parent / f'{out_prefix.name}-{p}_dataset' for p in phases}
     for d in outs.values():
         if (d / 'dataset.h5').exists() and not force:
             raise SystemExit(f'{d / "dataset.h5"} already exists; pass --force to overwrite')
 
-    collected = {p: {k: [] for k in STITCHED_FIELDS + ['images']} for p in PHASES}
+    intents = load_intents(pathlib.Path(intent_dir)) if intent_dir else None
+    fields = STITCHED_FIELDS + (INTENT_FIELDS if intents else [])
+    collected = {p: {k: [] for k in fields + ['images']} for p in PHASES}
     meta = {p: {k: [] for k in ('length', 'id', 'grip_width_mm', 'grip_force_n',
                                 'grip_speed_mmps', 'grip_pullback_mm', 't_start', 't_end')}
             for p in PHASES}
@@ -165,6 +186,13 @@ def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: flo
             n_frames = len(np.arange(1 / framerate, seg.t_final, 1 / framerate))
             if n_frames != lengths[i]:
                 raise ValueError(f'{ds_dir} episode {i} has {lengths[i]} frames, {ep} gives {n_frames}')
+            if intents:
+                key = f'{raw_dir.name}/{ep.name}'
+                if key not in intents[1]:
+                    raise ValueError(f'{intent_dir} has no episode {key}')
+                isl = intents[1][key]
+                if isl.stop - isl.start != lengths[i]:
+                    raise ValueError(f'{intent_dir} {key} has {isl.stop - isl.start} frames, {ds_dir} {lengths[i]}')
             transport = seg.t_transport_end - seg.t_down
             if not min_transport_s <= transport <= max_transport_s:
                 print(f'  skip {raw_dir.name}/{ep.name}: transport took {transport:.1f} s')
@@ -184,6 +212,8 @@ def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: flo
                     continue
                 for k in STITCHED_FIELDS:
                     collected[phase][k].append(data[k][idx])
+                for k in INTENT_FIELDS if intents else []:
+                    collected[phase][k].append(intents[0][k][isl.start + idx - offsets[i]])
                 collected[phase]['images'].append(
                     [str(ds_dir / p.decode()) for p in images[idx]])
                 meta[phase]['length'].append(len(idx))
@@ -206,7 +236,7 @@ def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: flo
         c, m = collected[phase], meta[phase]
         with h5py.File(out_dir / 'dataset.h5', 'w') as f:
             f.create_dataset('num_episodes', data=len(m['length']))
-            for k in STITCHED_FIELDS:
+            for k in fields:
                 f.create_dataset(k, data=np.concatenate(c[k], axis=0))
             f.create_dataset('images', data=sum(c['images'], []), dtype=h5py.string_dtype())
             f['images'].attrs['stored_as'] = 'filepath'
@@ -217,6 +247,8 @@ def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: flo
             g.attrs['framerate'] = framerate
             g.attrs['phase'] = phase
             g.attrs[GRIP_RANGE_ATTR] = grip_range
+            for k, v in (intents[2] if intents else {}).items():
+                g.attrs[k] = v
         L = np.asarray(m['length'])
         print(f'Wrote {out_dir / "dataset.h5"}: {len(L)} episodes, {L.sum()} steps '
               f'(length {L.min()}-{L.max()}, median {np.median(L):.0f})')
@@ -244,7 +276,11 @@ if __name__ == '__main__':
                         metavar=('WIDTH_MM', 'FORCE_N', 'SPEED_MMPS', 'PULLBACK_MM'),
                         help='gripper settings for episodes that did not record them (eval_splits.py '
                              'recordings ran with the pickup policy\'s grip_stats)')
+    parser.add_argument('--intents', type=str, default=None,
+                        help='intent dataset (scripts/intent_dataset.py) over the same sources: carry its '
+                             'intent, intent_label and contact fields into the outputs')
     parser.add_argument('--force', action='store_true', help='overwrite existing outputs')
     args = parser.parse_args()
     split(args.source, pathlib.Path(args.output), args.margin,
-          args.min_transport_s, args.max_transport_s, args.grip_open_mm, args.force, args.phases, args.grip_stats)
+          args.min_transport_s, args.max_transport_s, args.grip_open_mm, args.force, args.phases, args.grip_stats,
+          args.intents)

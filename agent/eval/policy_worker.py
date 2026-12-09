@@ -34,10 +34,12 @@ class PolicyWorker:
     that holds the policy. Requests are synchronous: one in flight at a time.
     """
 
-    def __init__(self, ckpt, device='cuda'):
+    def __init__(self, ckpt, device='cuda', serve=None):
+        """serve: the child's loop, serve(conn, ckpt, device) (default: a DiffusionPolicy's get_actions);
+        a module-level function, since the spawned child imports it."""
         ctx = mp.get_context('spawn')   # a forked child cannot use CUDA
         self._conn, child = ctx.Pipe()
-        self._proc = ctx.Process(target=_serve, args=(child, ckpt, device), daemon=True)
+        self._proc = ctx.Process(target=serve or _serve, args=(child, ckpt, device), daemon=True)
         self._proc.start()
         child.close()
         self._ready = False
