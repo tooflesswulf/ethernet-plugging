@@ -12,7 +12,8 @@ Buttons as in teleoperation.py: Circle gripper (grip[open | close]: the arm hold
 fingers stop), Triangle z-force mode, Cross stiff base z, D-pad down move-to-port, D-pad up (or
 the plug-in detection) unplug and release, Square exit. Per mode:
     free      L2 (L1 = down) move_z[..], left stick move_xy[..]; nothing: idle (hold)
-    z-force   the setpoint ramps by itself to --setpoint (at full L2's 3.1 N/s) and L2 / L1 do
+    z-force   the setpoint starts at the Fz reading (Triangle) and ramps by itself, at full L2's
+              3.1 N/s, to that reading + --setpoint_delta (or to an absolute --setpoint); L2 / L1 do
               nothing; before contact any stick is descend[xy | tilt ..] (the loop carries base z),
               after it slide[..]; nothing: descend[none] / idle (hold)
     stiff z   L1 + L2 push_in[press] (base z down), L2 back_off, nothing push_in[hold];
@@ -21,8 +22,8 @@ Free-space rotation alone (rotate[..]) is not in the vocabulary: it holds, unles
 
 Logged next to rawdata.h5 as primitive.npz, one row per control step on rawdata.h5's
 commands/time: t, label, kind ('input', 'none', 'grip', 'scripted'), mode, contact (the online
-latch the label used), setpoint, plus config (the args and the prototype table's corpus hash,
-JSON). rawdata.h5 itself is unchanged (its commands are the prototype's, its dualsense the stick).
+latch the label used), setpoint, plus zforce_entries ((t, Fz reading, setpoint target) per entry
+into z-force) and config (the args and the prototype table's corpus hash, JSON). rawdata.h5 itself is unchanged (its commands are the prototype's, its dualsense the stick).
 """
 import argparse
 import json
@@ -36,7 +37,10 @@ from robot.robot_execution import RobotExecution
 from robot.env import GRIP_CLOSED
 from robot.intents import IntentTracker, Prototypes, PROTOTYPES, command, label
 
-DEFAULT_SETPOINT_N = 2.0     # the demos' median setpoint at contact (p10-p90 1.3-3.2 N)
+# [N] the operators' setpoint raise after Triangle: median of 80 v2/v3 demos (p10-p90 1.2-2.5), from a reading
+# of -0.3-0.5 N to ~1.9 N. Relative, since the Fz reading at the port is not always ~0: holding the plug it read
+# 1.5-2.7 N in robot-logs/ethernet-primitive, and an absolute 2 N then lifted the arm (episode 2: z 49 -> 83 mm).
+DEFAULT_SETPOINT_DELTA_N = 1.8
 
 
 class PrimitiveTeleop(Teleoperation):
@@ -46,6 +50,8 @@ class PrimitiveTeleop(Teleoperation):
         self.label, self.kind, self.mode = 'idle', 'none', 'free'
         self._labelled = False          # get_action ran this step (a sequence shadows it)
         self.log = {k: [] for k in ('t', 'label', 'kind', 'mode', 'contact', 'setpoint')}
+        self.zforce_entries = []        # (t, Fz reading, setpoint target)
+        self.sp_target = 0.
         self._last_save = time.perf_counter()
         super().__init__(args)
         self.tracker = IntentTracker(self.control_dt)
@@ -64,7 +70,9 @@ class PrimitiveTeleop(Teleoperation):
     def pre_run(self):
         print('============ PRIMITIVE TELEOP ============')
         print('The stick is classified into intent[arg]; the arm executes the label\'s prototype.')
-        print(f'z-force: setpoint ramps to {self.args.setpoint:.1f} N, L2 / L1 ignored. '
+        sp = (f'{self.args.setpoint:.1f} N' if self.args.setpoint is not None
+              else f'the Fz reading + {self.args.setpoint_delta:.1f} N')
+        print(f'z-force: setpoint ramps to {sp}, L2 / L1 ignored. '
               f'rotate[..] {"executes" if self.args.extra else "holds"} (--extra).')
         print('==========================================')
 
@@ -73,7 +81,14 @@ class PrimitiveTeleop(Teleoperation):
         if getattr(self, '_interrupt_sequence', None) is not None:
             return act                  # a sequence took over
         iface = self.iface
-        self.mode = 'zforce' if iface.adaptive_mode else 'stiff-z' if self.stiff_z else 'free'
+        mode = 'zforce' if iface.adaptive_mode else 'stiff-z' if self.stiff_z else 'free'
+        if mode == 'zforce' and self.mode != 'zforce':
+            # Triangle just set the setpoint to the filtered Fz reading (iface.activate_adaptive_mode)
+            reading = float(iface.target_zforce)
+            self.sp_target = self.args.setpoint if self.args.setpoint is not None else reading + self.args.setpoint_delta
+            self.zforce_entries.append((time.time() - self.env.t0, reading, self.sp_target))
+            print(f'\nz-force: Fz reading {reading:.2f} N, setpoint -> {self.sp_target:.2f} N')
+        self.mode = mode
         grip = None
         if iface.act.get('right_gripper'):
             grip = 'close' if iface.gripper_state == GRIP_CLOSED else 'open'
@@ -82,7 +97,7 @@ class PrimitiveTeleop(Teleoperation):
                                                     iface.target_zforce, grip)
         self.label = label(intent, arg)
         iface.targ_pose, iface.targ_zforce = command(iface.target_pose, iface.target_zforce, self.label, self.mode,
-                                                     self.protos, self.control_dt, self.args.setpoint)
+                                                     self.protos, self.control_dt, self.sp_target)
         self._labelled = True
         return RobotExecution.get_action(self)     # the iface targets, now moved by the prototype
 
@@ -110,7 +125,7 @@ class PrimitiveTeleop(Teleoperation):
             return
         arrays = {k: np.array(v) for k, v in self.log.items()}
         with open(path / 'primitive.npz.tmp', 'wb') as f:
-            np.savez(f, config=self.config(), **arrays)
+            np.savez(f, config=self.config(), zforce_entries=np.array(self.zforce_entries).reshape(-1, 3), **arrays)
         os.replace(path / 'primitive.npz.tmp', path / 'primitive.npz')
 
     def runtime_info(self):
@@ -131,8 +146,10 @@ if __name__ == "__main__":
     parser.add_argument('--path', type=str, default='../data/primitive-teleop', help='Base dataset directory')
     parser.add_argument('--id', type=int, default=None, help='Episode ID (default: next available)')
     parser.add_argument('-d', '--debug', action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument('--setpoint', type=float, default=DEFAULT_SETPOINT_N,
-                        help='[N] z-force setpoint the Triangle ramps to (the demos: ~2 N)')
+    parser.add_argument('--setpoint_delta', type=float, default=DEFAULT_SETPOINT_DELTA_N,
+                        help='[N] after Triangle the setpoint ramps to the Fz reading + this (the demos: ~1.8 N)')
+    parser.add_argument('--setpoint', type=float, default=None,
+                        help='[N] absolute z-force setpoint instead (lifts the arm when the reading is above it)')
     parser.add_argument('--extra', action=argparse.BooleanOptionalAction, default=False,
                         help='execute rotate[..] (rotation with no descent, not in the vocabulary) instead of holding')
     parser.add_argument('--prototypes', type=str, default=str(PROTOTYPES), help='label -> twist table')
