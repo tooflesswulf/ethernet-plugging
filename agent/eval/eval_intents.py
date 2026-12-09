@@ -15,12 +15,19 @@ diffusion policies: a pickup and an insert policy, joined by the same scripted m
         --insert_ckpt ../ckpts/intent-v2v3-insert-kobs-offset-h1-pad/ckpt_best.pth
 
 Each policy predicts, from the latest observation, a chunk of label probabilities (one per
-1 / framerate) and done scores; it runs in its own worker process, and its chunks are
-ensembled per control step by the RealtimeActionChunkingBuffer of eval_realtime.py (the
-probabilities ride in its linearly averaged gains channel). Every control step, IntentExecutor
-turns the ensembled probabilities into a command, as primitive_teleop.py does with the stick:
-    label     the most probable one ('scripted' never), adopted once it has stayed the most
-              probable for --hold seconds (the labeller merges runs under 0.15 s)
+1 / framerate) and done scores; it runs in its own worker process, at most --pred_hz times a
+second, and its chunks are ensembled per control step by the RealtimeActionChunkingBuffer of
+eval_realtime.py (the probabilities ride in its linearly averaged gains channel). The buffer
+reads each chunk at its own age, so older chunks bring in their later steps; it keeps enough
+chunks to cover the whole horizon (at the ~150 chunks/s the policy runs at uncapped, its
+default 32 covered 0.21 s, steps 0-4, where a stationary arm's "idle, then move" chunks are
+still idle: the first robot runs stalled there). Every control step, IntentExecutor turns the
+ensembled probabilities into a command, as primitive_teleop.py does with the stick:
+    label     --decide intent (default): the intent with the most probability summed over its
+              labels, then its most probable label (P(intent) P(arg | intent), from the flat
+              output); --decide label: the most probable label. Movement split over several
+              directions otherwise loses to idle. 'scripted' never. A new label is adopted once
+              it has been the choice for --hold seconds (the labeller merges runs under 0.15 s)
     motion    the label's prototype twist (robot/intent_prototypes.json) integrated onto the
               target; labels outside the vocabulary (rotate, press) hold unless --extra
     mode      set by the intent, forward only in insert (the demos never go back): descend /
@@ -37,7 +44,8 @@ and Cross do nothing.
 
 With --log_dir, next to rawdata.h5: phases.json (as eval_splits.py), intents.npz (per control
 step on commands/time: phase, label, mode, probability of the label, done score, setpoint) and
-chunks_<phase>.npz (every predicted chunk: t_obs, probs, dones, obs).
+chunks_<phase>.npz (every predicted chunk: t_obs, probs, dones, obs). The label's probability in
+intents.npz is that of the label; p_intent that of its intent.
 """
 from agent.eval.eval_splits import EvalSplits
 from agent.eval.realtime_chunking import RealtimeActionChunkingBuffer
@@ -105,16 +113,31 @@ class IntentExecutor:
     command (robot/intents.command).
     """
 
-    def __init__(self, label_names, phase, hold_s):
+    def __init__(self, label_names, phase, hold_s, decide='intent'):
+        assert decide in ('intent', 'label'), decide
         self.names = list(label_names)
-        self.phase, self.hold_s = phase, hold_s
+        self.phase, self.hold_s, self.decide = phase, hold_s, decide
+        intents = [n.split('[')[0] for n in self.names]
+        self.intent_names = sorted(set(intents), key=intents.index)
+        self.intent_of = np.array([self.intent_names.index(i) for i in intents])     # label -> intent index
         self.label, self.mode = 'idle', 'free'
         self.gripper = GRIP_OPEN if phase == 'pickup' else GRIP_CLOSED
         self._cand, self._cand_t = None, None
 
+    def choose(self, probs):
+        """The label to execute from (n_labels,) probabilities, by --decide."""
+        if self.decide == 'label':
+            return self.names[int(np.argmax(probs))]
+        p_int = np.bincount(self.intent_of, weights=probs, minlength=len(self.intent_names))
+        k = int(np.argmax(p_int))
+        return self.names[int(np.argmax(np.where(self.intent_of == k, probs, -1.)))]
+
+    def p_intent(self, probs, label):
+        return float(probs[self.intent_of == self.intent_of[self.names.index(label)]].sum())
+
     def step(self, probs, t):
         """probs: (n_labels,) ensembled probabilities at time t. Returns (label, mode, gripper)."""
-        best = self.names[int(np.argmax(probs))]
+        best = self.choose(probs)
         if best == self.label or self.hold_s <= 0:
             self._cand = None
             self.label = best
@@ -144,7 +167,8 @@ class EvalIntents(robot_execution.RobotExecution):
 
     def __init__(self, pickup_ckpt, insert_ckpt, device='cuda', log_dir=None, control_freq=100.0,
                  weight_decay=0.5, taper=0.15, done_threshold=0.5, insert_done=False, hold_s=0.1,
-                 setpoint_delta=SETPOINT_DELTA_N, setpoint=None, extra=False, prototypes=PROTOTYPES):
+                 decide='intent', pred_hz=20.0, setpoint_delta=SETPOINT_DELTA_N, setpoint=None, extra=False,
+                 prototypes=PROTOTYPES):
         self.ckpts = {'pickup': str(pickup_ckpt), 'insert': str(insert_ckpt)}
         # the workers load while the robot homes; the CPU copies only answer config questions
         self.workers = {p: PolicyWorker(c, device, serve=serve_intents) for p, c in self.ckpts.items()}
@@ -153,10 +177,11 @@ class EvalIntents(robot_execution.RobotExecution):
             assert pol.config['phase'] in (None, p), f'{self.ckpts[p]} is a {pol.config["phase"]} policy'
         self.protos = Prototypes(prototypes, extra=extra)
         self.done_threshold, self.insert_done = done_threshold, insert_done
-        self.hold_s, self.setpoint_delta, self.setpoint = hold_s, setpoint_delta, setpoint
+        self.hold_s, self.decide, self.pred_hz = hold_s, decide, pred_hz
+        self.setpoint_delta, self.setpoint = setpoint_delta, setpoint
         self.sp_target = 0.         # this z-force window's target, set on entering it
         self.config = dict(ckpts=self.ckpts, done_threshold=done_threshold, insert_done=insert_done, hold_s=hold_s,
-                           setpoint_delta=setpoint_delta, setpoint=setpoint, extra=extra,
+                           decide=decide, pred_hz=pred_hz, setpoint_delta=setpoint_delta, setpoint=setpoint, extra=extra,
                            weight_decay=weight_decay, taper=taper, corpus_hash=self.protos.meta['corpus_hash'])
         # the demos' gripper settings (teleoperation.py), which training read from them
         super().__init__(path=log_dir, control_freq=control_freq, gwidth=GRIP_WIDTH_MM, gforce=GRIP_FORCE_N,
@@ -167,16 +192,19 @@ class EvalIntents(robot_execution.RobotExecution):
         # the sticks, Triangle and Cross do nothing; iface.update still reads Square and the D-pad
         self.iface.update_pos_mode = self.iface.update_force_mode = lambda act, dt: None
         self.iface.enable_zadaptive = False
-        self.buffers = {p: RealtimeActionChunkingBuffer(action_dt=1.0 / pol.config['framerate'],
-                                                        weight_decay=weight_decay, taper=taper)
+        # enough chunks to cover a whole horizon at pred_hz (the default cap, 32, is sized for diffusion's
+        # few chunks a second); expired ones are pruned anyway
+        self.buffers = {p: RealtimeActionChunkingBuffer(
+                            action_dt=1.0 / pol.config['framerate'], weight_decay=weight_decay, taper=taper,
+                            max_chunks=int(np.ceil(pol.chunk / pol.config['framerate'] * pred_hz)) + 2)
                         for p, pol in self.policies.items()}
         self.obs_history = ObsHistory()
         self.prediction_thread = threading.Thread(target=self.prediction_loop)
         self.phase, self.phase_t_start, self.phase_log = 'pickup', time.time(), []
-        self.executor = IntentExecutor(self.policies['pickup'].label_names, 'pickup', hold_s)
-        self.mode, self.done, self.p_label = 'free', 0., 0.
+        self.executor = IntentExecutor(self.policies['pickup'].label_names, 'pickup', hold_s, decide)
+        self.mode, self.done, self.p_label, self.p_intent = 'free', 0., 0., 0.
         self._stepped = False
-        self.log = {k: [] for k in ('t', 'phase', 'label', 'mode', 'p_label', 'done', 'setpoint')}
+        self.log = {k: [] for k in ('t', 'phase', 'label', 'mode', 'p_label', 'p_intent', 'done', 'setpoint')}
 
     # ------------------------------------------------------------ phases
     def set_phase(self, phase, reason=None):
@@ -190,7 +218,7 @@ class EvalIntents(robot_execution.RobotExecution):
         # gains and z mode, and leaves the iface free at its last target with the gains restored.
         self.mode = 'free'
         if phase in POLICY_PHASES:
-            self.executor = IntentExecutor(self.policies[phase].label_names, phase, self.hold_s)
+            self.executor = IntentExecutor(self.policies[phase].label_names, phase, self.hold_s, self.decide)
         print(f'\n[{now:6.1f} s] {phase}' + (f'  ({reason})' if reason else ''))
 
     def set_mode(self, mode):
@@ -242,6 +270,7 @@ class EvalIntents(robot_execution.RobotExecution):
         _, _, self.done, probs = act
         label, mode, gripper = self.executor.step(probs, now)
         self.p_label = float(probs[self.executor.names.index(label)])
+        self.p_intent = self.executor.p_intent(probs, label)
         if self.done > self.done_threshold:
             if self.phase == 'pickup' and gripper == GRIP_CLOSED:
                 return self.start_transport(f'done={self.done:.2f}')
@@ -257,8 +286,14 @@ class EvalIntents(robot_execution.RobotExecution):
         return URPose(*iface.target_pose), gripper, iface.adaptive_mode, iface.target_zforce
 
     def prediction_loop(self):
-        """The current phase's policy on the latest obs, as fast as it runs; idle in scripted phases."""
+        """The current phase's policy on the latest obs, at most pred_hz times a second; idle in scripted phases."""
+        period = 1.0 / self.pred_hz if self.pred_hz else 0.
+        t_next = time.time()
         while not self.stop_event.is_set():
+            wait = t_next - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            t_next = max(t_next + period, time.time())        # after a stall, resume the cadence from now
             phase = self.phase
             if phase not in POLICY_PHASES:
                 time.sleep(0.01)
@@ -297,6 +332,7 @@ class EvalIntents(robot_execution.RobotExecution):
         L['label'].append(self.executor.label if self._stepped else 'scripted')
         L['mode'].append(self.mode if self._stepped else 'scripted')
         L['p_label'].append(self.p_label if self._stepped else np.nan)
+        L['p_intent'].append(self.p_intent if self._stepped else np.nan)
         L['done'].append(self.done if self._stepped else np.nan)
         L['setpoint'].append(action[3] if action[2] else np.nan)
         self._stepped = False
@@ -306,7 +342,7 @@ class EvalIntents(robot_execution.RobotExecution):
         n = sum(b._chunk_count for b in self.buffers.values())
         rate = n / max(time.time() - self._t_pred_start, 1e-3)
         zf = f' sp {self.iface.target_zforce:3.1f} N' if self.iface.adaptive_mode else ''
-        print(f'{self.phase:9s} {self.executor.label:<24s} p {self.p_label:.2f} {self.mode:7s}{zf} '
+        print(f'{self.phase:9s} {self.executor.label:<24s} p {self.p_intent:.2f}/{self.p_label:.2f} {self.mode:7s}{zf} '
               f'done {self.done:.2f}  fz {st["filtered_force"][2]:6.2f}  {rate:4.1f} chunks/s', end='\r')
 
     def close(self):
@@ -357,6 +393,11 @@ def parse_args():
     p.add_argument('--weight_decay', type=float, default=0.5,
                    help='recency-weighting rate (1/s) for ensembling overlapping chunks')
     p.add_argument('--taper', type=float, default=0.15, help="seconds a chunk's weight ramps in and out (0 = off)")
+    p.add_argument('--pred_hz', type=float, default=20.0,
+                   help="chunks predicted per second at most (0 = as fast as it runs; the policy's framerate is 20)")
+    p.add_argument('--decide', default='intent', choices=['intent', 'label'],
+                   help='intent: the most probable intent (summed over its labels), then its most probable label; '
+                        'label: the most probable label')
     p.add_argument('--hold', type=float, default=0.1,
                    help='seconds a new label must stay the most probable before it is executed (0 = off)')
     p.add_argument('--done_threshold', type=float, default=0.5,
@@ -379,4 +420,5 @@ if __name__ == '__main__':
     EvalIntents(args.pickup_ckpt, args.insert_ckpt, device=args.device, log_dir=args.log_dir,
                 control_freq=args.control_freq, weight_decay=args.weight_decay, taper=args.taper,
                 done_threshold=args.done_threshold, insert_done=args.insert_done, hold_s=args.hold,
+                decide=args.decide, pred_hz=args.pred_hz,
                 setpoint_delta=args.setpoint_delta, setpoint=args.setpoint, extra=args.extra, prototypes=args.prototypes).run()
