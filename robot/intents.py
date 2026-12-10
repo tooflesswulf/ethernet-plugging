@@ -263,7 +263,12 @@ def command(pose, setpoint, lab, mode, protos, dt, sp_target):
     and the setpoint ramps to sp_target at SETPOINT_RATE (the operator's full-L2 rate).
     """
     v, w = protos.twist(lab)
+    return command_twist(pose, setpoint, v, w, mode, dt, sp_target)
+
+
+def command_twist(pose, setpoint, v, w, mode, dt, sp_target):
+    """command() for a given base-frame twist (v m/s, w rad/s) instead of a label's prototype."""
     if mode == 'zforce':
-        v = v * np.r_[1, 1, 0]
+        v = np.asarray(v) * np.r_[1, 1, 0]
         setpoint = setpoint + np.clip(sp_target - setpoint, -SETPOINT_RATE * dt, SETPOINT_RATE * dt)
     return integrate(pose, v, w, dt), setpoint
