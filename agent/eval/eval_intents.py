@@ -28,8 +28,14 @@ ensembled probabilities into a command, as primitive_teleop.py does with the sti
               output); --decide label: the most probable label. Movement split over several
               directions otherwise loses to idle. 'scripted' never. A new label is adopted once
               it has been the choice for --hold seconds (the labeller merges runs under 0.15 s)
-    motion    the label's prototype twist (robot/intent_prototypes.json) integrated onto the
-              target; labels outside the vocabulary (rotate, press) hold unless --extra
+    motion    --motion argmax: the label's prototype twist (robot/intent_prototypes.json) integrated
+              onto the target. --motion expected: the probability-weighted sum of the prototype
+              twists, sum_l P(l) twist(l), over the labels of the current mode (other modes' labels
+              count as holding): opposite directions cancel and an uncertain policy moves slowly, as
+              the diffusion policy does (its wrong-direction plans are ~6 mm/s against ~20 mm/s
+              right; the argmax runs a wrong label at full sweep speed, ~49 mm/s). The label still
+              sets the mode and the gripper, and the arm holds while it is grip[..].
+              Labels outside the vocabulary (rotate, press) hold unless --extra
     mode      set by the intent, forward only in insert (the demos never go back): descend /
               slide (press) -> z-force: the setpoint starts at the measured Fz (as Triangle) and
               ramps at full L2's rate to that reading + --setpoint_delta, what the operators added
@@ -55,7 +61,7 @@ from agent.utils.utils import resize_image
 from agent.dataset.sequence import IMAGE_SIZE
 from agent.model.intent_policy import IntentPolicy
 from teleoperation import Teleoperation, STIFF_Z_K, GRIP_WIDTH_MM, GRIP_FORCE_N, GRIP_SPEED_MMPS, GRIP_PULLBACK_MM
-from robot.intents import Prototypes, PROTOTYPES, command
+from robot.intents import Prototypes, PROTOTYPES, command, command_twist
 from robot.env import URPose, GRIP_OPEN, GRIP_CLOSED
 from robot import robot_execution, fdcc
 import numpy as np
@@ -113,9 +119,15 @@ class IntentExecutor:
     command (robot/intents.command).
     """
 
-    def __init__(self, label_names, phase, hold_s, decide='intent'):
+    def __init__(self, label_names, phase, hold_s, decide='intent', protos=None):
+        """protos: a robot.intents.Prototypes, for expected_twist."""
         assert decide in ('intent', 'label'), decide
         self.names = list(label_names)
+        if protos is not None:
+            tw = [protos.twist(n) for n in self.names]          # non-executing labels hold: zero twist
+            self.V, self.W = np.array([t[0] for t in tw]), np.array([t[1] for t in tw])
+        mode_of = [INTENT_MODE.get(n.split('[')[0]) for n in self.names]
+        self.allowed = {m: np.array([mo in (None, m) for mo in mode_of]) for m in MODES}
         self.phase, self.hold_s, self.decide = phase, hold_s, decide
         intents = [n.split('[')[0] for n in self.names]
         self.intent_names = sorted(set(intents), key=intents.index)
@@ -131,6 +143,11 @@ class IntentExecutor:
         p_int = np.bincount(self.intent_of, weights=probs, minlength=len(self.intent_names))
         k = int(np.argmax(p_int))
         return self.names[int(np.argmax(np.where(self.intent_of == k, probs, -1.)))]
+
+    def expected_twist(self, probs, mode):
+        """sum_l P(l) twist(l) over the labels allowed in `mode` (base v m/s, w rad/s); the rest count as holding."""
+        p = np.where(self.allowed[mode], probs, 0.)
+        return p @ self.V, p @ self.W
 
     def p_intent(self, probs, label):
         return float(probs[self.intent_of == self.intent_of[self.names.index(label)]].sum())
@@ -167,7 +184,7 @@ class EvalIntents(robot_execution.RobotExecution):
 
     def __init__(self, pickup_ckpt, insert_ckpt, device='cuda', log_dir=None, control_freq=100.0,
                  weight_decay=0.5, taper=0.15, done_threshold=0.5, insert_done=False, hold_s=0.1,
-                 decide='intent', pred_hz=20.0, setpoint_delta=SETPOINT_DELTA_N, setpoint=None, extra=False,
+                 decide='intent', pred_hz=20.0, motion='argmax', setpoint_delta=SETPOINT_DELTA_N, setpoint=None, extra=False,
                  prototypes=PROTOTYPES):
         self.ckpts = {'pickup': str(pickup_ckpt), 'insert': str(insert_ckpt)}
         # the workers load while the robot homes; the CPU copies only answer config questions
@@ -177,11 +194,11 @@ class EvalIntents(robot_execution.RobotExecution):
             assert pol.config['phase'] in (None, p), f'{self.ckpts[p]} is a {pol.config["phase"]} policy'
         self.protos = Prototypes(prototypes, extra=extra)
         self.done_threshold, self.insert_done = done_threshold, insert_done
-        self.hold_s, self.decide, self.pred_hz = hold_s, decide, pred_hz
+        self.hold_s, self.decide, self.pred_hz, self.motion = hold_s, decide, pred_hz, motion
         self.setpoint_delta, self.setpoint = setpoint_delta, setpoint
         self.sp_target = 0.         # this z-force window's target, set on entering it
         self.config = dict(ckpts=self.ckpts, done_threshold=done_threshold, insert_done=insert_done, hold_s=hold_s,
-                           decide=decide, pred_hz=pred_hz, setpoint_delta=setpoint_delta, setpoint=setpoint, extra=extra,
+                           decide=decide, pred_hz=pred_hz, motion=motion, setpoint_delta=setpoint_delta, setpoint=setpoint, extra=extra,
                            weight_decay=weight_decay, taper=taper, corpus_hash=self.protos.meta['corpus_hash'])
         # the demos' gripper settings (teleoperation.py), which training read from them
         super().__init__(path=log_dir, control_freq=control_freq, gwidth=GRIP_WIDTH_MM, gforce=GRIP_FORCE_N,
@@ -201,7 +218,7 @@ class EvalIntents(robot_execution.RobotExecution):
         self.obs_history = ObsHistory()
         self.prediction_thread = threading.Thread(target=self.prediction_loop)
         self.phase, self.phase_t_start, self.phase_log = 'pickup', time.time(), []
-        self.executor = IntentExecutor(self.policies['pickup'].label_names, 'pickup', hold_s, decide)
+        self.executor = IntentExecutor(self.policies['pickup'].label_names, 'pickup', hold_s, decide, self.protos)
         self.mode, self.done, self.p_label, self.p_intent = 'free', 0., 0., 0.
         self._stepped = False
         self.log = {k: [] for k in ('t', 'phase', 'label', 'mode', 'p_label', 'p_intent', 'done', 'setpoint')}
@@ -218,7 +235,7 @@ class EvalIntents(robot_execution.RobotExecution):
         # gains and z mode, and leaves the iface free at its last target with the gains restored.
         self.mode = 'free'
         if phase in POLICY_PHASES:
-            self.executor = IntentExecutor(self.policies[phase].label_names, phase, self.hold_s, self.decide)
+            self.executor = IntentExecutor(self.policies[phase].label_names, phase, self.hold_s, self.decide, self.protos)
         print(f'\n[{now:6.1f} s] {phase}' + (f'  ({reason})' if reason else ''))
 
     def set_mode(self, mode):
@@ -277,9 +294,15 @@ class EvalIntents(robot_execution.RobotExecution):
             if self.phase == 'insert' and self.insert_done:
                 return self.start_unplug(f'done={self.done:.2f}')
         self.set_mode(mode)
+        iface = self.iface
         if label.startswith('grip'):
             label = 'idle'          # insert: the gripper stays closed; either way the arm holds
-        iface = self.iface
+        elif self.motion == 'expected':
+            v, w = self.executor.expected_twist(probs, self.mode)
+            iface.targ_pose, iface.targ_zforce = command_twist(iface.target_pose, iface.target_zforce, v, w, self.mode,
+                                                               self.control_dt, self.sp_target)
+            self._stepped = True
+            return URPose(*iface.target_pose), gripper, iface.adaptive_mode, iface.target_zforce
         iface.targ_pose, iface.targ_zforce = command(iface.target_pose, iface.target_zforce, label, self.mode,
                                                      self.protos, self.control_dt, self.sp_target)
         self._stepped = True
@@ -398,6 +421,8 @@ def parse_args():
     p.add_argument('--decide', default='intent', choices=['intent', 'label'],
                    help='intent: the most probable intent (summed over its labels), then its most probable label; '
                         'label: the most probable label')
+    p.add_argument('--motion', default='argmax', choices=['argmax', 'expected'],
+                   help="argmax: the chosen label's prototype; expected: the probability-weighted prototype twist")
     p.add_argument('--hold', type=float, default=0.1,
                    help='seconds a new label must stay the most probable before it is executed (0 = off)')
     p.add_argument('--done_threshold', type=float, default=0.5,
@@ -420,5 +445,5 @@ if __name__ == '__main__':
     EvalIntents(args.pickup_ckpt, args.insert_ckpt, device=args.device, log_dir=args.log_dir,
                 control_freq=args.control_freq, weight_decay=args.weight_decay, taper=args.taper,
                 done_threshold=args.done_threshold, insert_done=args.insert_done, hold_s=args.hold,
-                decide=args.decide, pred_hz=args.pred_hz,
+                decide=args.decide, pred_hz=args.pred_hz, motion=args.motion,
                 setpoint_delta=args.setpoint_delta, setpoint=args.setpoint, extra=args.extra, prototypes=args.prototypes).run()

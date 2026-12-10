@@ -63,26 +63,42 @@ class DiffusionPolicy(nn.Module):
         action_anchor: str = 'pose',
         short_obs_horizon: int = 1,
         noise_net: str | None = None,
+        intent_encoding: str | None = None,
+        intent_labels: list[str] | tuple = (),
+        intent_table: list | None = None,
+        intent_only: bool = False,
     ):
         super().__init__()
         self.obs_fields = obs_fields if obs_fields is not None else ['pose', 'gripper_width']
         grip = GripperStats(*grip_stats) if grip_stats is not None else GripperStats(10, 40, 50, 5)
         self.grip_stats = GripperStats(*(float(x) for x in grip))
 
-        # Actions are [pose(6), gripper(1), done(1)?, log10 gains(6 per impedance field)].
+        # Actions are [pose(6), gripper(1), done(1)?, log10 gains(6 per impedance field), intent channels?],
+        # or [intent channels, done(1)?] with intent_only (StitchedSequenceDataset intent_encoding).
         # Checkpoints from before predict_done was saved have no gains, so infer it from the size.
         self.impedance_fields = tuple(impedance_fields)
         self.predict_done = (action_dim > 7) if predict_done is None else predict_done
-        imp_start = 7 + int(self.predict_done)
-        self.impedance_slice = slice(imp_start, imp_start + 6 * len(self.impedance_fields))
+        self.intent_encoding, self.intent_only = intent_encoding, intent_only
+        self.intent_labels = list(intent_labels)
+        self.intent_table = None if intent_table is None else np.asarray(intent_table, dtype=np.float32)
+        n_int = 0 if self.intent_table is None else self.intent_table.shape[1]
+        if intent_only:
+            assert not self.impedance_fields and n_int, 'intent_only: intent channels, no gains'
+            self.intent_slice = slice(0, n_int)
+            self.impedance_slice = slice(n_int, n_int)
+            assert action_dim == n_int + int(self.predict_done), f'action_dim {action_dim} != intent({n_int}) + done'
+        else:
+            imp_start = 7 + int(self.predict_done)
+            self.impedance_slice = slice(imp_start, imp_start + 6 * len(self.impedance_fields))
+            self.intent_slice = slice(self.impedance_slice.stop, self.impedance_slice.stop + n_int)
+            assert self.intent_slice.stop == action_dim, (
+                f'action_dim {action_dim} != pose(6) + gripper(1) + done({int(self.predict_done)}) '
+                f'+ 6 * {len(self.impedance_fields)} impedance fields + {n_int} intent channels')
         # Dataset field the delta actions are relative to at the chunk start (see
         # StitchedSequenceDataset.action_anchor): 'pose' (the actual TCP pose; checkpoints
         # from before this was saved) or 'target_pose' (the impedance spring target).
         assert action_anchor in ANCHOR_STATE_KEYS, action_anchor
         self.action_anchor = action_anchor
-        assert self.impedance_slice.stop == action_dim, (
-            f'action_dim {action_dim} != pose(6) + gripper(1) + done({int(self.predict_done)}) '
-            f'+ 6 * {len(self.impedance_fields)} impedance fields')
 
         # Architecture/config args; saved alongside the weights by save_checkpoint so
         # from_checkpoint can rebuild the policy without the caller knowing the dims.
@@ -105,6 +121,9 @@ class DiffusionPolicy(nn.Module):
             action_anchor=self.action_anchor,
             short_obs_horizon=short_obs_horizon,
         )
+        if intent_encoding:
+            self.config.update(intent_encoding=intent_encoding, intent_labels=self.intent_labels,
+                               intent_table=self.intent_table.tolist(), intent_only=intent_only)
         assert encoder_type in ENCODER_TYPES, encoder_type
         if noise_net is None:
             noise_net = 'crossunet' if encoder_type == 'vit' else 'unet'
@@ -322,6 +341,19 @@ class DiffusionPolicy(nn.Module):
 
         return self.unnormalize_actions(naction)
 
+    def decode_intents(self, actions):
+        """Intent label per step of unnormalized action chunks (..., horizon, action_dim): the label whose
+        intent_table row is nearest the predicted intent channels (argmax for one-hot). Returns label
+        indices into intent_labels, and the (..., horizon, n_labels) negative squared distances."""
+        assert self.intent_table is not None, 'this policy predicts no intents'
+        x = actions[..., self.intent_slice]
+        table = torch.as_tensor(self.intent_table, device=x.device) if torch.is_tensor(x) else self.intent_table
+        if torch.is_tensor(x):
+            score = -((x.unsqueeze(-2) - table) ** 2).sum(-1)
+        else:
+            score = -((x[..., None, :] - table) ** 2).sum(-1)
+        return score.argmax(-1), score
+
     def decode_impedance(self, actions, log=False):
         """
         Split the predicted gains out of an unnormalized action chunk.
@@ -366,6 +398,7 @@ class DiffusionPolicy(nn.Module):
             des_widths: (horizon,) desired gripper widths.
             des_done:   (horizon,) end-of-episode / task-complete score in [0, 1].
         """
+        assert not self.intent_only, 'an intent_only policy predicts no poses'
         if torch.is_tensor(actions):
             actions = actions.detach().cpu().numpy()
         actions = np.asarray(actions)

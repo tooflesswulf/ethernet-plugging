@@ -4,6 +4,7 @@ labels of scripts/intent_dataset.py, executed by robot/intents.py's prototypes) 
 end-of-phase (done) signal, for one phase (pickup or insert).
 
 Training:   label_logits, done_logits = policy(conditions)
+            (+ aux = policy(conditions, with_aux=True)[2] with aux_dim: the future target displacement)
 Inference:  label_probs, done_prob = policy.predict(conditions)
 """
 import torch
@@ -37,12 +38,13 @@ class IntentPolicy(nn.Module):
 
     def __init__(self, label_names, intent_names, state_dim, obs_fields, obs_horizon=1, chunk=16,
                  hidden=512, state_hidden=256, dropout=0.1, shift_pad=8, pretrained=True,
-                 framerate=20.0, phase=None, ignore_labels=('scripted',)):
+                 framerate=20.0, phase=None, ignore_labels=('scripted',), aux_dim=0, img_norm='imagenet'):
         super().__init__()
         self.config = dict(label_names=list(label_names), intent_names=list(intent_names), state_dim=state_dim,
                            obs_fields=list(obs_fields), obs_horizon=obs_horizon, chunk=chunk, hidden=hidden,
                            state_hidden=state_hidden, dropout=dropout, shift_pad=shift_pad, pretrained=pretrained,
-                           framerate=float(framerate), phase=phase, ignore_labels=list(ignore_labels))
+                           framerate=float(framerate), phase=phase, ignore_labels=list(ignore_labels),
+                           aux_dim=aux_dim, img_norm=img_norm)
         self.label_names = list(label_names)
         self.n_labels = len(label_names)
         self.obs_horizon, self.chunk, self.shift_pad = obs_horizon, chunk, shift_pad
@@ -54,13 +56,22 @@ class IntentPolicy(nn.Module):
         self.vision = replace_bn_with_gn(get_resnet('resnet18', weights='IMAGENET1K_V1' if pretrained else None))
         self.state_mlp = nn.Sequential(nn.Linear(state_dim * obs_horizon, state_hidden), nn.Mish(),
                                        nn.Linear(state_hidden, state_hidden))
-        self.head = nn.Sequential(nn.Linear(512 * obs_horizon + state_hidden, hidden), nn.Mish(), nn.Dropout(dropout),
+        feat_dim = 512 * obs_horizon + state_hidden
+        self.head = nn.Sequential(nn.Linear(feat_dim, hidden), nn.Mish(), nn.Dropout(dropout),
                                   nn.Linear(hidden, hidden), nn.Mish(), nn.Dropout(dropout),
                                   nn.Linear(hidden, chunk * (self.n_labels + 1)))
+        # auxiliary training target only (unused at inference): aux_dim values per chunk step, e.g. the
+        # normalized displacement of the controller target, so the shared features must encode geometry
+        self.aux_dim = aux_dim
+        if aux_dim:
+            self.aux_head = nn.Sequential(nn.Linear(feat_dim, hidden), nn.Mish(), nn.Linear(hidden, chunk * aux_dim))
         self.register_buffer('state_min', -torch.ones(state_dim))
         self.register_buffer('state_max', torch.ones(state_dim))
-        self.register_buffer('img_mean', torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1))
-        self.register_buffer('img_std', torch.tensor(IMAGENET_STD).view(1, 3, 1, 1))
+        # img_norm 'none': images go in as [0, 1], as DiffusionPolicy's ResNet takes them (load_vision_from)
+        assert img_norm in ('imagenet', 'none'), img_norm
+        mean, std = (IMAGENET_MEAN, IMAGENET_STD) if img_norm == 'imagenet' else ((0., 0., 0.), (1., 1., 1.))
+        self.register_buffer('img_mean', torch.tensor(mean).view(1, 3, 1, 1))
+        self.register_buffer('img_std', torch.tensor(std).view(1, 3, 1, 1))
 
     @classmethod
     def from_checkpoint(cls, ckpt_path, device='cpu'):
@@ -68,6 +79,14 @@ class IntentPolicy(nn.Module):
         policy = cls(**{**ckpt['config'], 'pretrained': False})     # weights come from the checkpoint
         policy.load_state_dict(ckpt['model_state_dict'])
         return policy.to(device)
+
+    def load_vision_from(self, diffusion_ckpt):
+        """Copy a DiffusionPolicy's ResNet ('resnet' encoder: the same ResNet18 with GroupNorm) into self.vision.
+        It was trained on [0, 1] images: build this policy with img_norm='none'."""
+        assert self.config['img_norm'] == 'none', 'the diffusion encoder takes unnormalized images: img_norm="none"'
+        sd = torch.load(diffusion_ckpt, map_location='cpu', weights_only=False)['model_state_dict']
+        pre = 'nets.vision_encoder.'
+        self.vision.load_state_dict({k[len(pre):]: v for k, v in sd.items() if k.startswith(pre)})
 
     def set_norm_stats(self, lo, hi):
         self.state_min.copy_(torch.as_tensor(lo, dtype=torch.float32))
@@ -84,9 +103,10 @@ class IntentPolicy(nn.Module):
             x = torch.cat([x[:, :1].expand(-1, self.obs_horizon - x.shape[1], *x.shape[2:]), x], dim=1)
         return x
 
-    def forward(self, conditions):
+    def forward(self, conditions, with_aux=False):
         """conditions: {'rgb': (B, T, 3, H, W) in [0, 1], 'state': (B, T, state_dim) raw}.
-        Returns label logits (B, chunk, n_labels) and done logits (B, chunk)."""
+        Returns label logits (B, chunk, n_labels) and done logits (B, chunk); with_aux, also the
+        auxiliary head's (B, chunk, aux_dim)."""
         imgs = self._history(conditions['rgb'].float())
         b, t = imgs.shape[:2]
         x = imgs.flatten(end_dim=1)
@@ -94,7 +114,10 @@ class IntentPolicy(nn.Module):
             x = random_shift(x, self.shift_pad)
         feat = self.vision((x - self.img_mean) / self.img_std).reshape(b, t * 512)
         s = self.normalize_states(self._history(conditions['state'].float())).flatten(start_dim=1)
-        out = self.head(torch.cat([feat, self.state_mlp(s)], dim=-1)).reshape(b, self.chunk, self.n_labels + 1)
+        h = torch.cat([feat, self.state_mlp(s)], dim=-1)
+        out = self.head(h).reshape(b, self.chunk, self.n_labels + 1)
+        if with_aux:
+            return out[..., :-1], out[..., -1], self.aux_head(h).reshape(b, self.chunk, self.aux_dim)
         return out[..., :-1], out[..., -1]
 
     @torch.no_grad()
