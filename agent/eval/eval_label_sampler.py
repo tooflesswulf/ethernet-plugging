@@ -297,8 +297,8 @@ class EvalLabelSampler(EvalIntents):
 
 def parse_args():
     p = argparse.ArgumentParser(description='Split evaluation: intent classifier for pickup, label sampler for insert.')
-    p.add_argument('--pickup_ckpt', default='../ckpts/intent-v2v3-pickup-dpenc-frozen/ckpt_best.pth')
-    p.add_argument('--insert_ckpt', default='../ckpts/intent-v2v3-insert-sampler-dpft/ckpt_best.pth')
+    p.add_argument('--pickup_ckpt', default='../ckpts/intent-v2v3-pickup-kernel-frozen-l1.0/ckpt_final.pth')
+    p.add_argument('--insert_ckpt', default='../ckpts/intent-v2v3-insert-sampler-rand/ckpt_best.pth')
     p.add_argument('--device', default='cuda')
     p.add_argument('--log_dir', default=None, help='where to save robot log data (None disables logging)')
     p.add_argument('--control_freq', '--hz', type=float, default=100.0)
@@ -309,7 +309,7 @@ def parse_args():
     p.add_argument('--taper', type=float, default=0.15, help='pickup: chunk weight ramp (s)')
     p.add_argument('--pred_hz', type=float, default=20.0, help='predictions per second at most (both phases)')
     p.add_argument('--decide', default='intent', choices=['intent', 'label'], help='pickup: as eval_intents.py')
-    p.add_argument('--motion', default='argmax', choices=['argmax', 'expected'], help='pickup: as eval_intents.py')
+    p.add_argument('--motion', default='expected', choices=['argmax', 'expected'], help='pickup: as eval_intents.py')
     p.add_argument('--hold', type=float, default=0.1, help='pickup: as eval_intents.py')
     p.add_argument('--done_threshold', type=float, default=0.5)
     p.add_argument('--insert_done', action='store_true', help="also end insert on the sampler's done probability")
