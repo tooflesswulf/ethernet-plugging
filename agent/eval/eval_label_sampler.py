@@ -15,6 +15,9 @@ Insert, per label slot (1 / framerate = 50 ms, counted from the start of the ins
                (--queue 4 = 0.2 s, well above the ~8 ms sample time); after a stall the queue refills from one
                sample. Scheduled labels are never changed, so the tap / wait rhythm the sampler commits to is
                executed as sampled.
+    settle     no sample for the first --settle_s of insert (the last command repeats): the scripted motion's stiff
+               gains take ~0.1 s to decay back to the free ones, and a stiffness the demos only show at the end
+               (stiff-z) made the first, unprefixed samples predict done = 1 and push_in.
     allowed    labels may only be drawn if their mode is the executor's current one or a later one (insert goes
                free -> z-force -> stiff-z and never back), or they have none (idle); queued labels of an
                earlier mode (queued before the switch) hold.
@@ -106,7 +109,7 @@ class EvalLabelSampler(EvalIntents):
                  weight_decay=0.5, taper=0.15, done_threshold=0.5, insert_done=False, hold_s=0.1,
                  decide='intent', pred_hz=20.0, motion='argmax', setpoint_delta=SETPOINT_DELTA_N, setpoint=None,
                  extra=False, pickup_prototypes=PROTOTYPES, insert_prototypes=TAPS_VOCAB, queue=4, temperature=1.0,
-                 steps=None):
+                 steps=None, settle_s=0.5):
         # EvalIntents.__init__ loads both phases as IntentPolicy with one vocabulary; here they differ, so its body
         # is repeated with per-phase policies, workers and vocabularies.
         self.ckpts = {'pickup': str(pickup_ckpt), 'insert': str(insert_ckpt)}
@@ -124,7 +127,7 @@ class EvalLabelSampler(EvalIntents):
         self.done_threshold, self.insert_done = done_threshold, insert_done
         self.hold_s, self.decide, self.pred_hz, self.motion = hold_s, decide, pred_hz, motion
         self.setpoint_delta, self.setpoint = setpoint_delta, setpoint
-        self.queue, self.temperature, self.steps = queue, temperature, steps
+        self.queue, self.temperature, self.steps, self.settle_s = queue, temperature, steps, settle_s
         assert 1 <= queue < self.policies['insert'].chunk, f'--queue {queue} must be in 1 .. chunk - 1'
         self.sp_target = 0.
         self.config = dict(ckpts=self.ckpts, done_threshold=done_threshold, insert_done=insert_done, hold_s=hold_s,
@@ -132,7 +135,8 @@ class EvalLabelSampler(EvalIntents):
                            setpoint=setpoint, extra=extra, weight_decay=weight_decay, taper=taper,
                            prototypes={p: v.path for p, v in self.protos_by_phase.items()},
                            corpus_hash={p: v.meta.get('corpus_hash') for p, v in self.protos_by_phase.items()},
-                           insert_executor='label_sampler', queue=queue, temperature=temperature, steps=steps)
+                           insert_executor='label_sampler', queue=queue, temperature=temperature, steps=steps,
+                           settle_s=settle_s)
         robot_execution.RobotExecution.__init__(
             self, path=log_dir, control_freq=control_freq, gwidth=GRIP_WIDTH_MM, gforce=GRIP_FORCE_N,
             gspeed=GRIP_SPEED_MMPS, gpullback=GRIP_PULLBACK_MM,
@@ -232,7 +236,7 @@ class EvalLabelSampler(EvalIntents):
                 time.sleep(wait)
             t_next = max(t_next + period, time.time())
             phase = self.phase
-            if phase not in POLICY_PHASES:
+            if phase not in POLICY_PHASES or (phase == 'insert' and time.time() - self.phase_t_start < self.settle_s):
                 time.sleep(0.01)
                 continue
             policy, worker = self.policies[phase], self.workers[phase]
@@ -274,7 +278,7 @@ class EvalLabelSampler(EvalIntents):
         if self.phase != 'insert':
             return super().runtime_info()
         st = self.last_obs['state']
-        rate = self._n_samples / max(time.time() - self.phase_t_start, 1e-3)
+        rate = self._n_samples / max(time.time() - self.phase_t_start - self.settle_s, 1e-3)
         with self.sched_lock:
             k = self.slot(time.time())
             q = sum(1 for s in self.sched if s >= k)
@@ -305,6 +309,8 @@ def parse_args():
     p.add_argument('--queue', type=int, default=4, help='insert: label slots queued ahead (1 / framerate each)')
     p.add_argument('--temperature', type=float, default=1.0, help='insert: sampling temperature (< 1: sharper)')
     p.add_argument('--steps', type=int, default=None, help='insert: reveal steps per sample (default: the chunk)')
+    p.add_argument('--settle_s', type=float, default=0.5,
+                   help='insert: wait this long after the scripted motion before sampling (the gains settle)')
     p.add_argument('--weight_decay', type=float, default=0.5, help='pickup: chunk ensembling recency weight (1/s)')
     p.add_argument('--taper', type=float, default=0.15, help='pickup: chunk weight ramp (s)')
     p.add_argument('--pred_hz', type=float, default=20.0, help='predictions per second at most (both phases)')
@@ -331,4 +337,4 @@ if __name__ == '__main__':
                      decide=args.decide, pred_hz=args.pred_hz, motion=args.motion, setpoint_delta=args.setpoint_delta,
                      setpoint=args.setpoint, extra=args.extra, pickup_prototypes=args.pickup_prototypes,
                      insert_prototypes=args.insert_prototypes, queue=args.queue, temperature=args.temperature,
-                     steps=args.steps).run()
+                     steps=args.steps, settle_s=args.settle_s).run()
