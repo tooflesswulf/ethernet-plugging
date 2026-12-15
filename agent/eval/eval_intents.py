@@ -61,7 +61,7 @@ from agent.utils.utils import resize_image
 from agent.dataset.sequence import IMAGE_SIZE
 from agent.model.intent_policy import IntentPolicy
 from teleoperation import Teleoperation, STIFF_Z_K, GRIP_WIDTH_MM, GRIP_FORCE_N, GRIP_SPEED_MMPS, GRIP_PULLBACK_MM
-from robot.intents import Prototypes, PROTOTYPES, command, command_twist
+from robot.intents import Prototypes, PROTOTYPES, LabelClock, command, command_twist
 from robot.env import URPose, GRIP_OPEN, GRIP_CLOSED
 from robot import robot_execution, fdcc
 import numpy as np
@@ -77,7 +77,7 @@ POLICY_PHASES = ('pickup', 'insert')
 # reading of -0.3-0.5 N to ~1.9 N, 2 s in
 SETPOINT_DELTA_N = 1.8
 MODES = ('free', 'zforce', 'stiff-z')                 # the order insert goes through
-INTENT_MODE = {'descend': 'zforce', 'slide': 'zforce', 'press': 'zforce',
+INTENT_MODE = {'descend': 'zforce', 'slide': 'zforce', 'press': 'zforce', 'wiggle': 'zforce',
                'push_in': 'stiff-z', 'back_off': 'stiff-z'}
 
 
@@ -112,6 +112,18 @@ def serve_intents(conn, ckpt, device):
 # ============================================================
 # Label -> command (no hardware: scripts can replay it on logged obs)
 # ============================================================
+OFFLINE_ONLY = {'scripted', 'press[up]', 'press[down]'}     # in every intent dataset's label set, never executed
+
+
+def check_vocabulary(label_names, protos, ckpt):
+    """A checkpoint's labels must be the vocabulary file's (scripts/intent_dataset.py --vocab), less OFFLINE_ONLY:
+    otherwise labels it was trained on would silently hold, or prototypes would be for a different label set."""
+    ours, theirs = set(label_names) - OFFLINE_ONLY, set(protos.labels)
+    if ours != theirs:
+        raise SystemExit(f'{ckpt}: labels differ from --prototypes {protos.path}; '
+                         f'only in the checkpoint: {sorted(ours - theirs)}; only in the file: {sorted(theirs - ours)}')
+
+
 class IntentExecutor:
     """
     Per control step: ensembled label probabilities -> the label to execute (with the --hold
@@ -124,7 +136,7 @@ class IntentExecutor:
         assert decide in ('intent', 'label'), decide
         self.names = list(label_names)
         if protos is not None:
-            tw = [protos.twist(n) for n in self.names]          # non-executing labels hold: zero twist
+            tw = [protos.mean_twist(n) for n in self.names]     # non-executing labels hold: zero twist; a wiggle, its lean
             self.V, self.W = np.array([t[0] for t in tw]), np.array([t[1] for t in tw])
         mode_of = [INTENT_MODE.get(n.split('[')[0]) for n in self.names]
         self.allowed = {m: np.array([mo in (None, m) for mo in mode_of]) for m in MODES}
@@ -193,13 +205,17 @@ class EvalIntents(robot_execution.RobotExecution):
         for p, pol in self.policies.items():
             assert pol.config['phase'] in (None, p), f'{self.ckpts[p]} is a {pol.config["phase"]} policy'
         self.protos = Prototypes(prototypes, extra=extra)
+        for p, pol in self.policies.items():
+            check_vocabulary(pol.label_names, self.protos, self.ckpts[p])
+        self.label_clock = LabelClock(1.0 / control_freq)
         self.done_threshold, self.insert_done = done_threshold, insert_done
         self.hold_s, self.decide, self.pred_hz, self.motion = hold_s, decide, pred_hz, motion
         self.setpoint_delta, self.setpoint = setpoint_delta, setpoint
         self.sp_target = 0.         # this z-force window's target, set on entering it
         self.config = dict(ckpts=self.ckpts, done_threshold=done_threshold, insert_done=insert_done, hold_s=hold_s,
                            decide=decide, pred_hz=pred_hz, motion=motion, setpoint_delta=setpoint_delta, setpoint=setpoint, extra=extra,
-                           weight_decay=weight_decay, taper=taper, corpus_hash=self.protos.meta['corpus_hash'])
+                           weight_decay=weight_decay, taper=taper, corpus_hash=self.protos.meta['corpus_hash'],
+                           prototypes=self.protos.path)
         # the demos' gripper settings (teleoperation.py), which training read from them
         super().__init__(path=log_dir, control_freq=control_freq, gwidth=GRIP_WIDTH_MM, gforce=GRIP_FORCE_N,
                          gspeed=GRIP_SPEED_MMPS, gpullback=GRIP_PULLBACK_MM,
@@ -304,7 +320,7 @@ class EvalIntents(robot_execution.RobotExecution):
             self._stepped = True
             return URPose(*iface.target_pose), gripper, iface.adaptive_mode, iface.target_zforce
         iface.targ_pose, iface.targ_zforce = command(iface.target_pose, iface.target_zforce, label, self.mode,
-                                                     self.protos, self.control_dt, self.sp_target)
+                                                     self.protos, self.control_dt, self.sp_target, self.label_clock(label))
         self._stepped = True
         return URPose(*iface.target_pose), gripper, iface.adaptive_mode, iface.target_zforce
 
@@ -434,7 +450,8 @@ def parse_args():
                    help='[N] absolute z-force setpoint instead (subject to the force sensor drift)')
     p.add_argument('--extra', action=argparse.BooleanOptionalAction, default=False,
                    help='execute rotate[..] / press[..] (not in the vocabulary) instead of holding')
-    p.add_argument('--prototypes', default=str(PROTOTYPES), help='label -> twist table')
+    p.add_argument('--prototypes', default=str(PROTOTYPES),
+                   help='vocabulary file: label list and what each label commands (must match the checkpoints)')
     return p.parse_args()
 
 

@@ -224,27 +224,68 @@ class IntentTracker:
 # Prototypes: what each label commands
 # ============================================================
 class Prototypes:
-    """label -> canonical commanded twist in base axes (v m/s, w rad/s), from intent_prototypes.json
-    (scripts/export_intent_prototypes.py). Labels outside the vocabulary hold unless `extra`."""
+    """
+    A vocabulary file (scripts/export_intent_prototypes.py): the label list and what each label
+    commands. Several can coexist (robot/intent_prototypes.json is the default); pick one with
+    --prototypes. Keys:
+        labels      label -> entry. A twist entry is the canonical commanded twist in base axes
+                    (v m/s, w rad/s). An entry with "kind": "wiggle" is a sinusoid along a base
+                    axis, centred where the label starts: v(t) = axis * amp_m * omega * cos(omega t),
+                    omega = 2 pi / period_s, t = time since the label started (plus lean_v, m/s;
+                    its v / w are the mean, lean_v).
+        vocabulary  the ordered label list (what scripts/intent_dataset.py --vocab trains on);
+                    files without it (the original intent_prototypes.json) are VOCABULARY + EXTRA.
+    Labels outside the vocabulary hold, as do extra ones unless `extra`.
+    """
 
     def __init__(self, path=PROTOTYPES, extra=False):
+        self.path = str(path)
         with open(path) as f:
             self.meta = json.load(f)
+        self.labels = list(self.meta.get('vocabulary', VOCABULARY + EXTRA))
         self.table = {k: (np.array(e['v'], float), np.array(e['w'], float), e)
                       for k, e in self.meta['labels'].items()}
+        self.wiggles = {k: (np.array(e['axis'], float), float(e['amp_m']), 2 * np.pi / float(e['period_s']),
+                            np.array(e.get('lean_v', [0., 0., 0.]), float))
+                        for k, e in self.meta['labels'].items() if e.get('kind') == 'wiggle'}
         self.extra = extra
         self.unknown = set()            # labels with no entry (should not happen; held)
 
     def executes(self, lab):
         return lab in self.table and (not self.table[lab][2]['extra'] or self.extra)
 
-    def twist(self, lab):
+    def twist(self, lab, t=0.):
+        """The label's command t s after it started (only wiggles depend on t)."""
         if not self.executes(lab):
             if lab not in self.table:
                 self.unknown.add(lab)
             return np.zeros(3), np.zeros(3)
+        if lab in self.wiggles:
+            axis, amp, om, lean = self.wiggles[lab]
+            return axis * amp * om * np.cos(om * t) + lean, np.zeros(3)
         v, w, _ = self.table[lab]
         return v, w
+
+    def mean_twist(self, lab):
+        """The label's average command (a wiggle's is its lean): for expected-twist mixing."""
+        if not self.executes(lab):
+            return np.zeros(3), np.zeros(3)
+        v, w, _ = self.table[lab]
+        return v, w
+
+
+class LabelClock:
+    """Time since the executed label last changed, one control step at a time (for wiggles)."""
+
+    def __init__(self, dt):
+        self.dt, self.label, self.n = dt, None, 0
+
+    def __call__(self, lab):
+        if lab == self.label:
+            self.n += 1
+        else:
+            self.label, self.n = lab, 0
+        return self.n * self.dt
 
 
 def integrate(pose, v, w, dt):
@@ -256,13 +297,13 @@ def integrate(pose, v, w, dt):
     return p
 
 
-def command(pose, setpoint, lab, mode, protos, dt, sp_target):
+def command(pose, setpoint, lab, mode, protos, dt, sp_target, t_label=0.):
     """
     One control step of primitive teleop: (target pose, z-force setpoint) after executing `lab`
     from (pose, setpoint). In z-force mode base z belongs to the force loop (env overwrites it),
     and the setpoint ramps to sp_target at SETPOINT_RATE (the operator's full-L2 rate).
     """
-    v, w = protos.twist(lab)
+    v, w = protos.twist(lab, t_label)
     return command_twist(pose, setpoint, v, w, mode, dt, sp_target)
 
 
