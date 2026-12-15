@@ -408,7 +408,7 @@ class EvalIntents(robot_execution.RobotExecution):
 
 def parse_args():
     p = argparse.ArgumentParser(description='Split (pickup -> transport -> insert -> unplug) evaluation of intent policies.')
-    p.add_argument('--pickup_ckpt', default='../ckpts/intent-v2v3-pickup-noforce-h1-pad/ckpt_best.pth')
+    p.add_argument('--pickup_ckpt', default='../ckpts/intent-v2v3-pickup-kernel-frozen-l1.0/ckpt_final.pth')
     p.add_argument('--insert_ckpt', default='../ckpts/intent-v2v3-insert-kobs-offset-h1-pad/ckpt_best.pth')
     p.add_argument('--device', default='cuda')
     p.add_argument('--log_dir', default=None, help='where to save robot log data (None disables logging)')
@@ -421,7 +421,7 @@ def parse_args():
     p.add_argument('--decide', default='intent', choices=['intent', 'label'],
                    help='intent: the most probable intent (summed over its labels), then its most probable label; '
                         'label: the most probable label')
-    p.add_argument('--motion', default='argmax', choices=['argmax', 'expected'],
+    p.add_argument('--motion', default='expected', choices=['argmax', 'expected'],
                    help="argmax: the chosen label's prototype; expected: the probability-weighted prototype twist")
     p.add_argument('--hold', type=float, default=0.1,
                    help='seconds a new label must stay the most probable before it is executed (0 = off)')
