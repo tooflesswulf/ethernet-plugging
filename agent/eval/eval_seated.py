@@ -302,7 +302,7 @@ def parse_args():
     i.add_argument('--prototypes', default=str(PROTOTYPES), help='intent: vocabulary of the pickup checkpoint '
                    '(and of the insert one, without --insert_prototypes)')
     i.add_argument('--pickup_prototypes', default=str(PROTOTYPES), help='sampler: vocabulary of the pickup checkpoint')
-    i.add_argument('--insert_prototypes', default=None,
+    i.add_argument('--insert_prototypes', default='robot/vocab_taps.json',
                    help='vocabulary of the insert checkpoint (default: sampler robot/vocab_taps.json, intent '
                         '--prototypes); the seated classifiers need robot/vocab_taps.json')
     s = p.add_argument_group('sampler (eval_label_sampler.py)')
