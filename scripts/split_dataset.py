@@ -24,6 +24,11 @@ episodes without the scripted markers (e.g. DAgger rollouts from
 teleoperation_rl.py) are skipped with a warning. --phases insert writes only the insert
 dataset (the pickups of policy rollouts are no demonstrations).
 
+--insert_end seated --stages <csv> ends insert at the plug seating instead of the network: at t_seated +
+--seated_steps frames (the trainers label the last chunk of an episode done, so done = seated, and the push-in
+leaves insert). The csv (~/analysis/insert-policies/seated_times.py) has key (<raw dir name>/<episode dir name>) and
+t_seated on the rawdata.h5 clock; episodes not in it are skipped. Labels are not changed, only where insert ends.
+
 --intents <dir> also carries the operator-intent fields (intent, intent_label, contact) and their
 name attrs from a dataset made by scripts/intent_dataset.py over the same sources: its episodes
 are found by metadata/source (<raw dir name>/<episode dir name>) and checked by frame count.
@@ -125,19 +130,29 @@ def load_intents(intent_dir: pathlib.Path):
         data = {k: f[k][:] for k in INTENT_FIELDS}
         offsets = np.r_[0, np.cumsum(f['metadata/length'][:])]
         names = [s.decode() for s in f['metadata/source'][:]]
-        attrs = {k: f['metadata'].attrs[k] for k in INTENT_ATTRS}
+        attrs = {k: f['metadata'].attrs[k] for k in INTENT_ATTRS + ['intent_vocab', 'intent_vocab_md5']
+                 if k in f['metadata'].attrs}
     return data, {n: slice(offsets[i], offsets[i + 1]) for i, n in enumerate(names)}, attrs
 
 
-def phase_windows(seg: Segments, margin: float) -> dict:
-    """Time window [t0, t1) of each phase. `margin` skips the gain ramp after transport."""
+def phase_windows(seg: Segments, margin: float, t_insert_end=None) -> dict:
+    """Time window [t0, t1) of each phase. `margin` skips the gain ramp after transport; `t_insert_end` (if
+    earlier) ends insert before the network comes up."""
+    t1 = seg.t_net if t_insert_end is None else min(seg.t_net, t_insert_end)
     return {'pickup': (0., seg.t_down),
-            'insert': (seg.t_transport_end + margin, seg.t_net)}
+            'insert': (seg.t_transport_end + margin, t1)}
+
+
+def load_seated(csv_path):
+    """{'<raw dir name>/<episode dir name>': t_seated} from a seated_times.csv."""
+    import csv
+    with open(csv_path) as f:
+        return {r['key']: float(r['t_seated']) for r in csv.DictReader(f)}
 
 
 def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: float,
           max_transport_s: float, grip_open_mm: float, force: bool, phases=PHASES, grip_stats=None,
-          intent_dir=None):
+          intent_dir=None, seated=None, seated_steps=16):
     outs = {p: out_prefix.parent / f'{out_prefix.name}-{p}_dataset' for p in phases}
     for d in outs.values():
         if (d / 'dataset.h5').exists() and not force:
@@ -197,8 +212,19 @@ def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: flo
             if not min_transport_s <= transport <= max_transport_s:
                 print(f'  skip {raw_dir.name}/{ep.name}: transport took {transport:.1f} s')
                 continue
+            t_insert_end = None
+            if seated is not None:
+                key = f'{raw_dir.name}/{ep.name}'
+                if key not in seated:
+                    print(f'  skip {key}: no seated time')
+                    continue
+                if not seg.t_transport_end < seated[key] < seg.t_net:
+                    print(f'  skip {key}: seated at {seated[key]:.1f} s, outside insert '
+                          f'({seg.t_transport_end:.1f}-{seg.t_net:.1f} s)')
+                    continue
+                t_insert_end = seated[key] + seated_steps / framerate
             frame_t = (np.arange(lengths[i]) + 1) / framerate      # rawdata_to_dataset sample times
-            for phase, (t0, t1) in phase_windows(seg, margin).items():
+            for phase, (t0, t1) in phase_windows(seg, margin, t_insert_end).items():
                 if phase not in phases:
                     continue
                 idx = offsets[i] + np.where((frame_t >= t0) & (frame_t < t1))[0]
@@ -247,6 +273,9 @@ def split(sources, out_prefix: pathlib.Path, margin: float, min_transport_s: flo
             g.attrs['framerate'] = framerate
             g.attrs['phase'] = phase
             g.attrs[GRIP_RANGE_ATTR] = grip_range
+            if seated is not None and phase == 'insert':
+                g.attrs['insert_end'] = 'seated'
+                g.attrs['seated_steps'] = seated_steps
             for k, v in (intents[2] if intents else {}).items():
                 g.attrs[k] = v
         L = np.asarray(m['length'])
@@ -279,8 +308,16 @@ if __name__ == '__main__':
     parser.add_argument('--intents', type=str, default=None,
                         help='intent dataset (scripts/intent_dataset.py) over the same sources: carry its '
                              'intent, intent_label and contact fields into the outputs')
+    parser.add_argument('--insert_end', choices=['network', 'seated'], default='network',
+                        help='where insert ends: the network coming up, or the plug seating (needs --stages)')
+    parser.add_argument('--stages', type=str, default=None,
+                        help='seated_times.csv (key, t_seated on the rawdata.h5 clock) for --insert_end seated')
+    parser.add_argument('--seated_steps', type=int, default=16,
+                        help='frames kept after seating: the trainers\' done chunk (--chunk / --end_steps)')
     parser.add_argument('--force', action='store_true', help='overwrite existing outputs')
     args = parser.parse_args()
+    if (args.insert_end == 'seated') != (args.stages is not None):
+        parser.error('--insert_end seated goes with --stages')
     split(args.source, pathlib.Path(args.output), args.margin,
           args.min_transport_s, args.max_transport_s, args.grip_open_mm, args.force, args.phases, args.grip_stats,
-          args.intents)
+          args.intents, load_seated(args.stages) if args.stages else None, args.seated_steps)

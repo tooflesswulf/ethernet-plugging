@@ -5,6 +5,7 @@ import torch.nn as nn
 from scipy.spatial.transform import Rotation as R, RigidTransform as Tf
 from diffusers import DDIMScheduler
 
+from agent.model.modules import StateHistoryEncoder
 from agent.model.networks import ConditionalUnet1D, CrossUnet1D2, get_resnet, replace_bn_with_gn
 from agent.model.vit import VitEncoder, VitEncoderConfig
 from agent.dataset.sequence import ActionMode, GripperStats, DEFAULT_FRAMERATE
@@ -63,8 +64,28 @@ class DiffusionPolicy(nn.Module):
         action_anchor: str = 'pose',
         short_obs_horizon: int = 1,
         noise_net: str | None = None,
+        img_horizon: int | None = None,
+        state_horizon: int | None = None,
+        state_enc: str | None = None,
+        state_hidden: int = 256,
     ):
         super().__init__()
+        # Separate image / state histories (resnet or none + unet only): the last img_horizon images'
+        # features and an embedding (state_enc 'flat' MLP or 'conv' StateHistoryEncoder) of the last
+        # state_horizon states. state_enc None: the original per-frame [image features, state]
+        # conditioning over obs_horizon frames (checkpoints from before the split).
+        if state_enc is None:
+            assert img_horizon in (None, obs_horizon) and state_horizon in (None, obs_horizon), \
+                'separate image / state horizons need a state_enc'
+            img_horizon = state_horizon = obs_horizon
+        else:
+            assert state_enc in ('flat', 'conv'), state_enc
+            img_horizon = 1 if img_horizon is None else img_horizon
+            state_horizon = obs_horizon if state_horizon is None else state_horizon
+            if encoder_type == 'none':
+                img_horizon = 0
+            obs_horizon = max(img_horizon, state_horizon)
+        self.img_horizon, self.state_horizon, self.state_enc = img_horizon, state_horizon, state_enc
         self.obs_fields = obs_fields if obs_fields is not None else ['pose', 'gripper_width']
         grip = GripperStats(*grip_stats) if grip_stats is not None else GripperStats(10, 40, 50, 5)
         self.grip_stats = GripperStats(*(float(x) for x in grip))
@@ -105,6 +126,9 @@ class DiffusionPolicy(nn.Module):
             action_anchor=self.action_anchor,
             short_obs_horizon=short_obs_horizon,
         )
+        if state_enc is not None:
+            self.config.update(img_horizon=img_horizon, state_horizon=state_horizon, state_enc=state_enc,
+                               state_hidden=state_hidden)
         assert encoder_type in ENCODER_TYPES, encoder_type
         if noise_net is None:
             noise_net = 'crossunet' if encoder_type == 'vit' else 'unet'
@@ -122,7 +146,18 @@ class DiffusionPolicy(nn.Module):
         self.img_size = img_size
         self.num_diffusion_iters = num_diffusion_iters
 
-        if encoder_type == 'resnet':
+        if state_enc is not None:
+            assert noise_net == 'unet', 'state_enc goes with the FiLM ConditionalUnet1D (resnet or none)'
+            self.state_encoder = (
+                nn.Sequential(nn.Linear(state_dim * state_horizon, state_hidden), nn.Mish(),
+                              nn.Linear(state_hidden, state_hidden)) if state_enc == 'flat'
+                else StateHistoryEncoder(state_dim, state_horizon, state_hidden))
+            nets = {'noise_pred_net': ConditionalUnet1D(
+                input_dim=action_dim, global_cond_dim=vision_feature_dim * img_horizon + state_hidden)}
+            if encoder_type == 'resnet':
+                nets['vision_encoder'] = replace_bn_with_gn(get_resnet('resnet18'))
+            self.nets = nn.ModuleDict(nets)
+        elif encoder_type == 'resnet':
             # construct ResNet18 encoder; replace all BatchNorm with GroupNorm to
             # work with EMA — performance will tank if you forget to do this!
             vision_encoder = replace_bn_with_gn(get_resnet('resnet18'))
@@ -254,6 +289,13 @@ class DiffusionPolicy(nn.Module):
         # Pad a short history (e.g. the first steps of an eval episode) by repeating the
         # oldest frame, as the dataset does at episode starts. Every encoder needs exactly
         # obs_horizon frames.
+        if self.state_enc is not None:
+            states = self._pad_history(self.normalize_states(conditions['state'].float()), self.state_horizon)
+            feats = [self.state_encoder(states.flatten(start_dim=1) if self.state_enc == 'flat' else states)]
+            if self.img_horizon:
+                images = self._pad_history(conditions['rgb'].float(), self.img_horizon)
+                feats.insert(0, self.nets['vision_encoder'](images.flatten(end_dim=1)).reshape(images.shape[0], -1))
+            return torch.cat(feats, dim=-1)
         states = self._pad_history(self.normalize_states(conditions['state'].float()), self.obs_horizon)
         if self.encoder_type == 'none':
             return {'state': states} if self.noise_net == 'crossunet' else states.flatten(start_dim=1)

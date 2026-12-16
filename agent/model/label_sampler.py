@@ -23,7 +23,7 @@ masked token is revealed with probability (t - s) / t, drawn from the denoiser's
 with every non-prefix token masked: P(x_i | obs, prefix) per step, IntentPolicy.predict's quantity, for
 expected-value execution or comparison with the classifiers.
 
-Inherits IntentPolicy's ResNet18 + state MLP encoder, image / state normalization, load_vision_from and
+Inherits IntentPolicy's ResNet18 + state history encoder (encode), image / state normalization, load_vision_from and
 from_checkpoint; replaces its MLP label head with a small bidirectional transformer over [obs token, chunk tokens].
 The done signal stays a direct per-step head on the observation features.
 
@@ -35,25 +35,27 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from agent.model.intent_policy import IntentPolicy, random_shift
+from agent.model.intent_policy import IntentPolicy
 
 
 class LabelSamplerPolicy(IntentPolicy):
     def __init__(self, label_names, intent_names, state_dim, obs_fields, obs_horizon=1, chunk=16,
                  hidden=512, state_hidden=256, dropout=0.1, shift_pad=8, pretrained=True,
                  framerate=20.0, phase=None, ignore_labels=('scripted',), aux_dim=0, img_norm='imagenet',
-                 d_model=256, n_layers=4, n_heads=4, prefix_max=8, prefix_drop=0.3):
+                 d_model=256, n_layers=4, n_heads=4, prefix_max=8, prefix_drop=0.3,
+                 img_horizon=None, state_horizon=None, state_enc='flat'):
         assert aux_dim == 0, 'the sampler has no auxiliary head'
         super().__init__(label_names, intent_names, state_dim, obs_fields, obs_horizon=obs_horizon, chunk=chunk,
                          hidden=hidden, state_hidden=state_hidden, dropout=dropout, shift_pad=shift_pad,
                          pretrained=pretrained, framerate=framerate, phase=phase, ignore_labels=ignore_labels,
-                         aux_dim=0, img_norm=img_norm)
+                         aux_dim=0, img_norm=img_norm, img_horizon=img_horizon, state_horizon=state_horizon,
+                         state_enc=state_enc)
         del self.head                                       # IntentPolicy's marginal head: replaced below
         self.config.update(d_model=d_model, n_layers=n_layers, n_heads=n_heads, prefix_max=prefix_max,
                            prefix_drop=prefix_drop)
         self.prefix_max, self.prefix_drop = prefix_max, prefix_drop
         self.mask_id = self.n_labels                        # token index of MASK
-        feat_dim = 512 * obs_horizon + state_hidden
+        feat_dim = self.feat_dim
         self.cond_proj = nn.Sequential(nn.Linear(feat_dim, d_model), nn.Mish(), nn.Linear(d_model, d_model))
         self.tok = nn.Embedding(self.n_labels + 1, d_model)
         self.pos = nn.Parameter(torch.zeros(chunk + 1, d_model))
@@ -68,17 +70,6 @@ class LabelSamplerPolicy(IntentPolicy):
         self.ignore_mask[self.ignore] = True
 
     # ------------------------------------------------------------------ networks
-    def encode(self, conditions):
-        """Observation features (B, 512 * obs_horizon + state_hidden), as IntentPolicy.forward builds them."""
-        imgs = self._history(conditions['rgb'].float())
-        b, t = imgs.shape[:2]
-        x = imgs.flatten(end_dim=1)
-        if self.training and self.shift_pad > 0:
-            x = random_shift(x, self.shift_pad)
-        feat = self.vision((x - self.img_mean) / self.img_std).reshape(b, t * 512)
-        s = self.normalize_states(self._history(conditions['state'].float())).flatten(start_dim=1)
-        return torch.cat([feat, self.state_mlp(s)], dim=-1)
-
     def denoise(self, h, x):
         """h (B, feat_dim), x (B, chunk) tokens (label index or mask_id) -> clean-label logits (B, chunk, n_labels).
         Ignored labels (scripted) get -inf: never predicted, never sampled."""

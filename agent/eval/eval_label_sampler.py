@@ -36,7 +36,7 @@ from agent.eval.eval_intents import (EvalIntents, IntentExecutor, serve_intents,
                                      POLICY_PHASES, SETPOINT_DELTA_N, MODES, INTENT_MODE)
 from agent.eval.realtime_chunking import RealtimeActionChunkingBuffer
 from agent.eval.policy_worker import PolicyWorker
-from agent.utils.robot_utils import ObsHistory, build_states
+from agent.utils.robot_utils import ObsHistory, build_states, history_start, img_horizon
 from agent.utils.utils import resize_image
 from agent.dataset.sequence import IMAGE_SIZE
 from agent.model.intent_policy import IntentPolicy
@@ -65,7 +65,7 @@ def serve_sampler(conn, ckpt, device):
     policy = LabelSamplerPolicy.from_checkpoint(ckpt, device).eval()
     with torch.no_grad():               # warm up CUDA: the first sample takes ~0.4 s, which would empty the queue
         h = policy.obs_horizon
-        dummy = {'rgb': torch.zeros(1, h, 3, IMAGE_SIZE, IMAGE_SIZE, device=device),
+        dummy = {'rgb': torch.zeros(1, img_horizon(policy), 3, IMAGE_SIZE, IMAGE_SIZE, device=device),
                  'state': torch.zeros(1, h, policy.state_min.numel(), device=device)}
         for _ in range(3):
             policy.sample(dummy, prefix=torch.zeros(1, 2, dtype=torch.long, device=device))
@@ -75,7 +75,8 @@ def serve_sampler(conn, ckpt, device):
         if req is None:
             break
         obs = req['obs']
-        images = np.stack([resize_image(o['image'], (IMAGE_SIZE, IMAGE_SIZE), flip_channel=True) for o in obs])
+        images = np.stack([resize_image(o['image'], (IMAGE_SIZE, IMAGE_SIZE), flip_channel=True)
+                           for o in obs[-img_horizon(policy):]])
         states = build_states(obs, policy.config['obs_fields'])
         cond = {'rgb': torch.from_numpy(images).to(device, torch.float32).permute(0, 3, 1, 2).unsqueeze(0) / 255.0,
                 'state': torch.from_numpy(states).to(device, torch.float32).unsqueeze(0)}
@@ -242,7 +243,9 @@ class EvalLabelSampler(EvalIntents):
             policy, worker = self.policies[phase], self.workers[phase]
             t_obs = time.time()
             obs_deque = self.obs_history.frames(self.env.get_obs(), t_obs, policy.obs_horizon,
-                                                1.0 / policy.config['framerate'], t_min=self.phase_t_start)
+                                                1.0 / policy.config['framerate'],
+                                                t_min=history_start(phase, self.phase_t_start),
+                                                keep_images=img_horizon(policy))
             if phase == 'pickup':
                 probs, dones = worker.get_actions(obs_deque)
                 if self.phase != phase:

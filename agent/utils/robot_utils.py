@@ -32,6 +32,17 @@ OBS_FIELD_GETTERS = {
 }
 
 
+# Training insert episodes start this long after the scripted transport restores the teleop gains
+# (scripts/split_dataset.py --margin): the policies never saw the gain ramp, so on the robot insert
+# predictions wait as long, and their history starts there too.
+INSERT_MARGIN_S = 0.2
+
+
+def history_start(phase, phase_t_start):
+    """Earliest time a phase's observation history (and its first prediction) may use."""
+    return phase_t_start + (INSERT_MARGIN_S if phase == 'insert' else 0.)
+
+
 class ObsHistory:
     """
     Timestamped env obs, recorded at the control rate, from which a policy's observation
@@ -48,13 +59,21 @@ class ObsHistory:
         with self._lock:
             self._records.append((time.time() if t is None else t, obs))
 
-    def frames(self, latest, t_latest, horizon, dt, t_min=None):
+    def frames(self, latest, t_latest, horizon, dt, t_min=None, keep_images=None):
         """
         [obs at t_latest - (horizon - 1) * dt, ..., obs at t_latest - dt, latest]: each
         earlier slot is the recorded obs nearest its time. Records before t_min (the start
         of the episode / phase) are ignored; slots older than every remaining record get the
-        oldest one, as the dataset repeats an episode's first frame.
+        oldest one, as the dataset repeats an episode's first frame. keep_images: only the
+        newest that many frames keep their 'image' (a long state history with one image,
+        see img_horizon); older ones are copies with image None, so they are cheap to send.
         """
+        out = self._frames(latest, t_latest, horizon, dt, t_min)
+        if keep_images is not None and keep_images < len(out):
+            out = [{**o, 'image': None} for o in out[:len(out) - keep_images]] + out[len(out) - keep_images:]
+        return out
+
+    def _frames(self, latest, t_latest, horizon, dt, t_min):
         if horizon <= 1:
             return [latest]
         with self._lock:
@@ -87,10 +106,21 @@ def build_states(obs_deque, obs_fields):
     return np.stack(states)  # (T, state_dim)
 
 
+def img_horizon(policy):
+    """Images a policy looks at (the newest of its obs_horizon frames): DiffusionPolicy / IntentPolicy
+    img_horizon, or obs_horizon for checkpoints from before image and state histories were split.
+    At least 1 (a state-only policy ignores the image it is given)."""
+    h = getattr(policy, 'img_horizon', None)
+    if h is None:
+        cfg = getattr(policy, 'config', {})
+        h = cfg.get('img_horizon', cfg.get('obs_horizon', policy.obs_horizon))
+    return max(int(h), 1)
+
+
 def get_actions(policy: DiffusionPolicy, obs_deque, device='cuda', return_gains=False):
     """
     obs_deque: sequence of env obs dicts (len == policy.obs_horizon), each with
-               'image' and 'state'. Images and the proprio state vector are built
+               'image' and 'state' (the image only in the newest img_horizon(policy)). Images and the proprio state vector are built
                here; the state follows policy.obs_fields so it matches training.
     Returns (des_poses (H, 6) absolute [trans, rotvec], des_widths (H,),
     des_done (H,) end-of-episode score in [0, 1]) ready to execute.
@@ -98,7 +128,8 @@ def get_actions(policy: DiffusionPolicy, obs_deque, device='cuda', return_gains=
     ({} for a policy without an impedance head); see apply_gains.
     """
     img_size = policy.img_size
-    images = np.stack([resize_image(o['image'], (img_size, img_size), flip_channel=True) for o in obs_deque])
+    images = np.stack([resize_image(o['image'], (img_size, img_size), flip_channel=True)
+                       for o in obs_deque[-img_horizon(policy):]])
     states = build_states(obs_deque, policy.obs_fields)  # (T, state_dim)
 
     # current absolute pose/width to integrate the (possibly delta) actions from: the actual

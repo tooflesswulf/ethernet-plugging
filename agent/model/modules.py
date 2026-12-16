@@ -148,3 +148,30 @@ class ResidualMLP(nn.Module):
         for _, layer in enumerate(self.layers):
             x = layer(x)
         return x
+
+
+class StateHistoryEncoder(nn.Module):
+    """
+    Low-dim observation history (B, T, d), already normalized -> (B, out_dim). Nothing task-specific: every frame is
+    given both as is and minus the newest frame, so how far each field moved over the window is explicit; a temporal
+    conv stack (stride 2 until <= 6 steps) keeps the order of events (e.g. a fall, then stillness), and the newest
+    frame is added again at the head. With T = 1 it reduces to an MLP on the current state.
+    """
+
+    def __init__(self, state_dim, horizon, out_dim=256, channels=64, kernel=5):
+        super().__init__()
+        self.horizon = horizon
+        layers, length, c_in = [], horizon, 2 * state_dim
+        layers += [nn.Conv1d(c_in, channels, kernel, padding=kernel // 2), nn.GroupNorm(8, channels), nn.Mish()]
+        while length > 6:
+            layers += [nn.Conv1d(channels, channels, kernel, stride=2, padding=kernel // 2),
+                       nn.GroupNorm(8, channels), nn.Mish()]
+            length = (length + 1) // 2
+        self.conv = nn.Sequential(*layers)
+        self.head = nn.Sequential(nn.Linear(channels * length + state_dim, out_dim), nn.Mish(),
+                                  nn.Linear(out_dim, out_dim))
+
+    def forward(self, s):
+        assert s.shape[1] == self.horizon, (s.shape, self.horizon)
+        x = torch.cat([s, s - s[:, -1:]], dim=-1).transpose(1, 2)     # (B, 2d, T)
+        return self.head(torch.cat([self.conv(x).flatten(1), s[:, -1]], dim=-1))

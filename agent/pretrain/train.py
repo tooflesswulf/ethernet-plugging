@@ -34,6 +34,7 @@ def train(name, dataset_path, ckpt_dir, epochs=100,
           predict_done=True, end_signal_steps=None,
           obs_fields=None, pose_target='pose', action_anchor=None, impedance_fields=(),
           encoder_type='resnet', noise_net=None, obs_horizon=None, short_obs_horizon=1,
+          img_horizon=None, state_horizon=None, state_enc=None,
           action_horizon=16, batch_size=128,
           max_n_episodes=50, init_ckpt=None, lr=1e-4, use_wandb=False, log_interval=10, save_interval=10,
           device='cuda:0'):
@@ -47,6 +48,14 @@ def train(name, dataset_path, ckpt_dir, epochs=100,
         obs_horizon = 4 if encoder_type == 'vit' else 1
     # a state-only policy never looks at images: don't decode any
     img_cond_steps = 0 if encoder_type == 'none' else obs_horizon
+    if state_enc is not None:
+        # separate histories: state_horizon states (default obs_horizon), img_horizon images (default 1)
+        state_horizon = obs_horizon if state_horizon is None else state_horizon
+        img_horizon = 1 if img_horizon is None else img_horizon
+        img_cond_steps = 0 if encoder_type == 'none' else img_horizon
+        obs_horizon = max(img_cond_steps, state_horizon)
+    else:
+        assert img_horizon is None and state_horizon is None, '--img_horizon / --state_horizon need --state_enc'
     action_kwargs = dict(predict_done=predict_done, end_signal_steps=end_signal_steps,
                          pose_target=pose_target, action_anchor=action_anchor,
                          impedance_fields=impedance_fields)
@@ -81,7 +90,9 @@ def train(name, dataset_path, ckpt_dir, epochs=100,
                              obs_fields=obs_fields,
                              encoder_type=encoder_type,
                              noise_net=noise_net,
-                             short_obs_horizon=short_obs_horizon).to(device)
+                             short_obs_horizon=short_obs_horizon,
+                             img_horizon=img_horizon, state_horizon=state_horizon,
+                             state_enc=state_enc).to(device)
     if init_ckpt is not None:
         # Fine-tune: start from the checkpoint's (EMA) weights. Its state_dict also carries its
         # normalization buffers, which the weights were trained against, so they replace the
@@ -218,6 +229,12 @@ def parse_args():
                         help='observation history frames (default: 1 for resnet, 4 for vit)')
     parser.add_argument('--short_obs_horizon', type=int, default=1,
                         help='vit: most recent frames seen by the short-range ViT')
+    parser.add_argument('--state_enc', type=str, default=None, choices=['flat', 'conv'],
+                        help='separate image / state histories (resnet or none): embed the state history with an '
+                             'MLP (flat) or agent.model.modules.StateHistoryEncoder (conv)')
+    parser.add_argument('--img_horizon', type=int, default=None, help='with --state_enc: images seen (default 1)')
+    parser.add_argument('--state_horizon', type=int, default=None,
+                        help='with --state_enc: states seen, 1 / framerate apart (default obs_horizon)')
     parser.add_argument('--impedance', action='store_true', default=False,
                         help='shorthand for --pose_target target_pose --impedance_fields stiffness damping mass '
                              'with pose gripper_width force observations')
@@ -254,6 +271,7 @@ if __name__ == '__main__':
           impedance_fields=args.impedance_fields, max_n_episodes=args.max_episodes,
           encoder_type=args.encoder_type, noise_net=args.noise_net, obs_horizon=args.obs_horizon,
           short_obs_horizon=args.short_obs_horizon,
+          img_horizon=args.img_horizon, state_horizon=args.state_horizon, state_enc=args.state_enc,
           action_horizon=args.action_horizon, batch_size=args.batch_size,
           init_ckpt=args.init_ckpt, lr=args.lr,
           epochs=args.epochs, use_wandb=args.use_wandb, device=args.device)

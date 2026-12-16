@@ -56,7 +56,7 @@ intents.npz is that of the label; p_intent that of its intent.
 from agent.eval.eval_splits import EvalSplits
 from agent.eval.realtime_chunking import RealtimeActionChunkingBuffer
 from agent.eval.policy_worker import PolicyWorker
-from agent.utils.robot_utils import ObsHistory, build_states, wait_for_circle
+from agent.utils.robot_utils import ObsHistory, build_states, history_start, img_horizon, wait_for_circle
 from agent.utils.utils import resize_image
 from agent.dataset.sequence import IMAGE_SIZE
 from agent.model.intent_policy import IntentPolicy
@@ -88,7 +88,8 @@ def get_intents(policy, obs_deque, device):
     """Label probabilities (H, n_labels) and done scores (H,) from env obs dicts, preprocessed as
     robot_utils.get_actions does for the diffusion policies (the same as training's getimage)."""
     import torch
-    images = np.stack([resize_image(o['image'], (IMAGE_SIZE, IMAGE_SIZE), flip_channel=True) for o in obs_deque])
+    images = np.stack([resize_image(o['image'], (IMAGE_SIZE, IMAGE_SIZE), flip_channel=True)
+                       for o in obs_deque[-img_horizon(policy):]])
     states = build_states(obs_deque, policy.config['obs_fields'])
     cond = {'rgb': torch.from_numpy(images).to(device, torch.float32).permute(0, 3, 1, 2).unsqueeze(0) / 255.0,
             'state': torch.from_numpy(states).to(device, torch.float32).unsqueeze(0)}
@@ -197,16 +198,18 @@ class EvalIntents(robot_execution.RobotExecution):
     def __init__(self, pickup_ckpt, insert_ckpt, device='cuda', log_dir=None, control_freq=100.0,
                  weight_decay=0.5, taper=0.15, done_threshold=0.5, insert_done=False, hold_s=0.1,
                  decide='intent', pred_hz=20.0, motion='argmax', setpoint_delta=SETPOINT_DELTA_N, setpoint=None, extra=False,
-                 prototypes=PROTOTYPES):
+                 prototypes=PROTOTYPES, insert_prototypes=None):
         self.ckpts = {'pickup': str(pickup_ckpt), 'insert': str(insert_ckpt)}
         # the workers load while the robot homes; the CPU copies only answer config questions
         self.workers = {p: PolicyWorker(c, device, serve=serve_intents) for p, c in self.ckpts.items()}
         self.policies = {p: IntentPolicy.from_checkpoint(c, 'cpu').eval() for p, c in self.ckpts.items()}
         for p, pol in self.policies.items():
             assert pol.config['phase'] in (None, p), f'{self.ckpts[p]} is a {pol.config["phase"]} policy'
-        self.protos = Prototypes(prototypes, extra=extra)
+        # one vocabulary per phase (insert_prototypes None: the same as pickup's)
+        self.protos_by_phase = {'pickup': Prototypes(prototypes, extra=extra),
+                                'insert': Prototypes(insert_prototypes or prototypes, extra=extra)}
         for p, pol in self.policies.items():
-            check_vocabulary(pol.label_names, self.protos, self.ckpts[p])
+            check_vocabulary(pol.label_names, self.protos_by_phase[p], self.ckpts[p])
         self.label_clock = LabelClock(1.0 / control_freq)
         self.done_threshold, self.insert_done = done_threshold, insert_done
         self.hold_s, self.decide, self.pred_hz, self.motion = hold_s, decide, pred_hz, motion
@@ -214,8 +217,9 @@ class EvalIntents(robot_execution.RobotExecution):
         self.sp_target = 0.         # this z-force window's target, set on entering it
         self.config = dict(ckpts=self.ckpts, done_threshold=done_threshold, insert_done=insert_done, hold_s=hold_s,
                            decide=decide, pred_hz=pred_hz, motion=motion, setpoint_delta=setpoint_delta, setpoint=setpoint, extra=extra,
-                           weight_decay=weight_decay, taper=taper, corpus_hash=self.protos.meta['corpus_hash'],
-                           prototypes=self.protos.path)
+                           weight_decay=weight_decay, taper=taper,
+                           corpus_hash={p: v.meta.get('corpus_hash') for p, v in self.protos_by_phase.items()},
+                           prototypes={p: v.path for p, v in self.protos_by_phase.items()})
         # the demos' gripper settings (teleoperation.py), which training read from them
         super().__init__(path=log_dir, control_freq=control_freq, gwidth=GRIP_WIDTH_MM, gforce=GRIP_FORCE_N,
                          gspeed=GRIP_SPEED_MMPS, gpullback=GRIP_PULLBACK_MM,
@@ -240,6 +244,11 @@ class EvalIntents(robot_execution.RobotExecution):
         self.log = {k: [] for k in ('t', 'phase', 'label', 'mode', 'p_label', 'p_intent', 'done', 'setpoint')}
 
     # ------------------------------------------------------------ phases
+    @property
+    def protos(self):
+        """The current phase's vocabulary (scripted phases: insert's, the last one used)."""
+        return self.protos_by_phase['pickup' if getattr(self, 'phase', 'pickup') == 'pickup' else 'insert']
+
     def set_phase(self, phase, reason=None):
         """Enter `phase`; `reason` is what ended the current one."""
         now = time.time() - self.env.t0
@@ -338,10 +347,15 @@ class EvalIntents(robot_execution.RobotExecution):
                 time.sleep(0.01)
                 continue
             policy, worker, buffer = self.policies[phase], self.workers[phase], self.buffers[phase]
+            t_min = history_start(phase, self.phase_t_start)
+            if time.time() < t_min:
+                time.sleep(0.01)
+                continue
             t_obs = time.time()
             # history from this phase only, as the training episodes were cut
             obs_deque = self.obs_history.frames(self.env.get_obs(), t_obs, policy.obs_horizon,
-                                                1.0 / policy.config['framerate'], t_min=self.phase_t_start)
+                                                1.0 / policy.config['framerate'], t_min=t_min,
+                                                keep_images=img_horizon(policy))
             probs, dones = worker.get_actions(obs_deque)
             if self.phase != phase:
                 continue            # predicted across a phase change: never executed
@@ -452,6 +466,8 @@ def parse_args():
                    help='execute rotate[..] / press[..] (not in the vocabulary) instead of holding')
     p.add_argument('--prototypes', default=str(PROTOTYPES),
                    help='vocabulary file: label list and what each label commands (must match the checkpoints)')
+    p.add_argument('--insert_prototypes', default=None,
+                   help="the insert checkpoint's vocabulary, if not --prototypes (e.g. robot/vocab_taps.json)")
     return p.parse_args()
 
 
@@ -463,4 +479,5 @@ if __name__ == '__main__':
                 control_freq=args.control_freq, weight_decay=args.weight_decay, taper=args.taper,
                 done_threshold=args.done_threshold, insert_done=args.insert_done, hold_s=args.hold,
                 decide=args.decide, pred_hz=args.pred_hz, motion=args.motion,
-                setpoint_delta=args.setpoint_delta, setpoint=args.setpoint, extra=args.extra, prototypes=args.prototypes).run()
+                setpoint_delta=args.setpoint_delta, setpoint=args.setpoint, extra=args.extra, prototypes=args.prototypes,
+                insert_prototypes=args.insert_prototypes).run()

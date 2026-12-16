@@ -1,6 +1,6 @@
 from agent.eval.realtime_chunking import RealtimeActionChunkingBuffer, CommandLowpass
 from agent.eval.policy_worker import PolicyWorker
-from agent.utils.robot_utils import ObsHistory, build_states, wait_for_circle, apply_gains
+from agent.utils.robot_utils import ObsHistory, build_states, img_horizon, wait_for_circle, apply_gains
 from agent.dataset.sequence import GripperStats
 from agent.model.policy import DiffusionPolicy
 from robot import robot_execution
@@ -119,7 +119,7 @@ class EvalRealtimeChunking(robot_execution.RobotExecution):
             t_obs = time.time()  # observation time the chunk is anchored to
             # the current obs + its history at the training framerate (padded at the start)
             obs_deque = self.obs_history.frames(self.env.get_obs(), t_obs, obs_horizon, obs_dt,
-                                                t_min=self._t_pred_start)
+                                                t_min=self._t_pred_start, keep_images=img_horizon(self.policy))
 
             # get_actions (in the worker process) builds images + the obs_fields state vector
             # from the deque; waiting on it releases the GIL for the control loop.

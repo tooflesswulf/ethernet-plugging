@@ -132,7 +132,7 @@ def load_images(dataset_path, workers=32):
 class GpuBatches:
     """Batches of an IntentSequenceDataset gathered on the GPU: images (all frames of the file, shared
     across datasets of it), states, label chunks. Same history rule as StitchedSequenceDataset:
-    frame max(start - t, episode start) for t = cond_steps - 1 .. 0."""
+    frame max(start - t, episode start) for t = cond_steps - 1 .. 0; images of the last img_cond_steps of them."""
 
     def __init__(self, ds, images, batch_size, shuffle, device, soft_frames=None):
         self.images, self.bs, self.shuffle, self.device = images, batch_size, shuffle, device
@@ -141,6 +141,7 @@ class GpuBatches:
         idx = torch.as_tensor(ds.indices, device=device)
         back = torch.arange(ds.cond_steps - 1, -1, -1, device=device)
         self.frames = torch.maximum(idx[:, :1] - back, idx[:, 1:2])        # (n, cond_steps) frame per history step
+        self.img_steps = ds.img_cond_steps
         self.aux = None if ds.aux is None else torch.as_tensor(ds.aux, device=device)
         self.aux_mask = None if ds.aux is None else torch.as_tensor(ds.aux_mask, device=device)
         # per-frame label distributions of each chunk step's frame (past the episode end: the last frame; those
@@ -159,7 +160,7 @@ class GpuBatches:
             j = order[i * self.bs:(i + 1) * self.bs]
             fr = self.frames[j]
             b = dict(labels=self.actions[j, :, 0], done=self.actions[j, :, 1],
-                     cond={'state': self.obs[fr], 'rgb': self.images[fr].float() / 255.0})
+                     cond={'state': self.obs[fr], 'rgb': self.images[fr[:, -self.img_steps:]].float() / 255.0})
             if self.aux is not None:
                 b.update(aux=self.aux[j], aux_mask=self.aux_mask[j])
             if self.soft is not None:
@@ -327,7 +328,9 @@ def train(a):
     else:
         val_eps = val_episodes(a.data_dir, a.val_frac, a.seed) if a.val_frac > 0 else []
     train_eps = [e for e in range(n_eps) if e not in val_eps]
-    kw = dict(obs_fields=a.obs_fields, cond_steps=a.obs_horizon, img_cond_steps=a.obs_horizon,
+    img_h = a.obs_horizon if a.img_horizon is None else a.img_horizon
+    state_h = a.obs_horizon if a.state_horizon is None else a.state_horizon
+    kw = dict(obs_fields=a.obs_fields, cond_steps=max(img_h, state_h), img_cond_steps=img_h,
               horizon_steps=a.chunk, done_steps=a.done_steps, pad_end=a.pad_end, device='cpu')
     train_ds = IntentSequenceDataset(a.data_dir, episodes=train_eps, aux=bool(a.aux_weight), **kw)
     images = torch.as_tensor(load_images(a.data_dir), device=device)
@@ -356,7 +359,8 @@ def train(a):
                           obs_horizon=a.obs_horizon, chunk=a.chunk, hidden=a.hidden, dropout=a.dropout,
                           shift_pad=a.shift_pad, pretrained=a.pretrained and not a.init_encoder, framerate=train_ds.framerate,
                           phase=a.phase, aux_dim=6 if a.aux_weight else 0,
-                          img_norm='none' if a.init_encoder else 'imagenet').to(device)
+                          img_norm='none' if a.init_encoder else 'imagenet',
+                          img_horizon=img_h, state_horizon=state_h, state_enc=a.state_enc).to(device)
     if a.init_encoder:
         policy.load_vision_from(a.init_encoder)
         print(f'ResNet from {a.init_encoder}' + (' (frozen)' if a.freeze_encoder else ''))
@@ -441,6 +445,11 @@ def parse_args():
     p.add_argument('--obs_fields', nargs='+', default=['pose', 'gripper_width'],
                    help="state fields; 'force', or 'log_stiffness target_offset' (the controller's K and spring offset)")
     p.add_argument('--obs_horizon', type=int, default=1, help='frames of images + state history')
+    p.add_argument('--img_horizon', type=int, default=None, help='images seen (default --obs_horizon)')
+    p.add_argument('--state_horizon', type=int, default=None,
+                   help='states seen, 1 / framerate apart (default --obs_horizon)')
+    p.add_argument('--state_enc', default='flat', choices=['flat', 'conv'],
+                   help='state history embedding: MLP over the flattened history, or StateHistoryEncoder')
     p.add_argument('--chunk', type=int, default=16, help='future labels predicted per step')
     p.add_argument('--done_steps', type=int, default=None, help='last frames of an episode labelled done (default: --chunk)')
     p.add_argument('--pad_end', action=argparse.BooleanOptionalAction, default=True,

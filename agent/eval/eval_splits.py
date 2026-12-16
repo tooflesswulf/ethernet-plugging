@@ -19,7 +19,7 @@ chunks_<phase>.npz are saved next to rawdata.h5.
 from agent.eval.eval_realtime import EvalRealtimeChunking
 from agent.eval.realtime_chunking import RealtimeActionChunkingBuffer
 from agent.eval.policy_worker import PolicyWorker
-from agent.utils.robot_utils import interrupt, build_states
+from agent.utils.robot_utils import interrupt, build_states, history_start, img_horizon
 from agent.model.policy import DiffusionPolicy
 from teleoperation import Teleoperation
 from robot.env import URPose, GRIP_OPEN, GRIP_CLOSED
@@ -174,11 +174,16 @@ class EvalSplits(EvalRealtimeChunking):
                 continue
             worker, policy = self.policies[phase]
             buffer = self.buffers[phase]
+            t_min = history_start(phase, self.phase_t_start)
+            if time.time() < t_min:
+                time.sleep(0.01)
+                continue
             t_obs = time.time()
             # history from this phase only: training episodes are split by phase, and pad
             # the history at their start
             obs_deque = self.obs_history.frames(self.env.get_obs(), t_obs, policy.obs_horizon,
-                                                1.0 / policy.framerate, t_min=self.phase_t_start)
+                                                1.0 / policy.framerate, t_min=t_min,
+                                                keep_images=img_horizon(policy))
             des_poses, des_grips, des_done, des_gains = worker.get_actions(obs_deque)
             if self.phase != phase:
                 continue        # predicted across a phase change: never executed

@@ -23,12 +23,16 @@ at or before its time, as rawdata_to_dataset.py samples every other field. New p
                     press[up | down] (offline only)
     contact         bool, z-force contact (latched until force mode ends)
 plus metadata/source (dataset/episode per episode) and attrs intent_labeller / intent_labeller_md5.
+--vocab <json> (a robot/intents.py vocabulary file, e.g. robot/vocab_taps.json for intents_lib_taps.py's
+slide[wait]) takes intent_label_names from its 'vocabulary' instead: 'scripted', the vocabulary, then the
+offline-only labels; attrs intent_vocab / intent_vocab_md5 record it.
 All other per-frame fields common to every source are copied.
 """
 from pathlib import Path
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 import sys
 
@@ -73,12 +77,18 @@ def main():
                     help='raw demo directory (episode*/rawdata.h5); its <source>_dataset must exist. Repeatable.')
     ap.add_argument('--output', required=True, help='output dataset directory')
     ap.add_argument('--labeller', default=os.path.expanduser('~/analysis/primitive-axes/intents_lib.py'))
+    ap.add_argument('--vocab', default=None,
+                    help='vocabulary file (robot/intents.py Prototypes) whose label list replaces VOCABULARY + EXTRA')
     a = ap.parse_args()
 
     lib = load_labeller(a.labeller)
     md5 = hashlib.md5(Path(a.labeller).read_bytes()).hexdigest()
     intent_names = [SCRIPTED] + list(lib.INTENTS) + list(lib.EXTRA)
-    label_names = [SCRIPTED] + VOCABULARY + EXTRA + OFFLINE_LABELS
+    if a.vocab:
+        vocab = json.loads(Path(a.vocab).read_text())['vocabulary']
+        label_names = [SCRIPTED] + [x for x in vocab if x not in OFFLINE_LABELS] + OFFLINE_LABELS
+    else:
+        label_names = [SCRIPTED] + VOCABULARY + EXTRA + OFFLINE_LABELS
     intent_idx = {k: i for i, k in enumerate(intent_names)}
     label_idx = {k: i for i, k in enumerate(label_names)}
 
@@ -156,6 +166,9 @@ def main():
         g.attrs['intent_label_names'] = label_names
         g.attrs['intent_labeller'] = str(Path(a.labeller).resolve())
         g.attrs['intent_labeller_md5'] = md5
+        if a.vocab:
+            g.attrs['intent_vocab'] = str(Path(a.vocab).resolve())
+            g.attrs['intent_vocab_md5'] = hashlib.md5(Path(a.vocab).read_bytes()).hexdigest()
 
     intent = np.concatenate(out['intent']); label = np.concatenate(out['intent_label'])
     print(f'{len(sources)} episodes, {len(intent)} frames -> {outdir / "dataset.h5"}')
