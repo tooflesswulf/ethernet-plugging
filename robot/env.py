@@ -236,7 +236,8 @@ class Env:
         if phase == 'start':
             self._gc_start = time.time()
         elif self._gc_start is not None:
-            t = self._gc_start - getattr(self, 't0', self._gc_start)
+            t0 = getattr(self, 't0', None)          # None until reset(): GC passes before it log at t = 0
+            t = self._gc_start - (self._gc_start if t0 is None else t0)
             self.gc_log.append((t, time.time() - self._gc_start, info['generation'], info['collected']))
             self._gc_start = None
 
