@@ -269,8 +269,8 @@ PICKUP_DEFAULT = {'dp': '../ckpts/ethernet-impedance-v2v3-pickup-tgt-noforce/ckp
                   'sampler': '../ckpts/intent-v2v3-pickup-kernel-frozen-l1.0/ckpt_final.pth'}
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description='Seated-gated split evaluation (insert -> confirm -> scripted push).')
+def make_parser(description='Seated-gated split evaluation (insert -> confirm -> scripted push).'):
+    p = argparse.ArgumentParser(description=description)
     p.add_argument('--executor', required=True, choices=list(EXECUTORS))
     p.add_argument('--insert_ckpt', required=True)
     p.add_argument('--pickup_ckpt', default=None, help='default: the executor\'s usual pickup policy')
@@ -310,10 +310,16 @@ def parse_args():
     s.add_argument('--temperature', type=float, default=1.0)
     s.add_argument('--steps', type=int, default=None)
     s.add_argument('--settle_s', type=float, default=0.5)
-    return p.parse_args()
+    return p
 
 
-def build(a):
+def parse_args():
+    return make_parser().parse_args()
+
+
+def build(a, intent_cls=None, **extra):
+    """The evaluation for parsed args `a`; intent_cls replaces SeatedIntents (e.g. dagger_intents.DaggerIntents),
+    with `extra` keyword arguments."""
     gate = dict(auto_confirm=a.auto_confirm, confirm_timeout=a.confirm_timeout, refire_s=a.refire_s,
                 insert_timeout=a.insert_timeout, push_speed=a.push_speed, push_depth=a.push_depth,
                 push_timeout=a.push_timeout, push_settle=a.push_settle)
@@ -325,8 +331,8 @@ def build(a):
     intent = dict(hold_s=a.hold, decide=a.decide, pred_hz=a.pred_hz, motion=a.motion,
                   setpoint_delta=a.setpoint_delta, setpoint=a.setpoint, extra=a.extra)
     if a.executor == 'intent':
-        return SeatedIntents(pickup, a.insert_ckpt, prototypes=a.prototypes, insert_prototypes=a.insert_prototypes,
-                             **common, **intent, **gate)
+        return (intent_cls or SeatedIntents)(pickup, a.insert_ckpt, prototypes=a.prototypes,
+                                             insert_prototypes=a.insert_prototypes, **common, **intent, **gate, **extra)
     return SeatedSampler(pickup, a.insert_ckpt, pickup_prototypes=a.pickup_prototypes,
                          insert_prototypes=a.insert_prototypes or TAPS_VOCAB, queue=a.queue, temperature=a.temperature,
                          steps=a.steps, settle_s=a.settle_s, **common, **intent, **gate)
