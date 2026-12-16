@@ -132,7 +132,11 @@ def main():
     for act in p._actions:
         if act.dest == 'executor':
             act.required = False
-    p.set_defaults(executor='intent')
+    p.set_defaults(
+        executor='intent',
+        insert_ckpt='../ckpts/intent-seated-kernel-h1/ckpt_best.pth',
+        log_dir='../dataset/dagger-intents/kernel-h1'
+    )
     d = p.add_argument_group('dagger')
     d.add_argument('--dagger', default='override', choices=['override', 'residual'],
                    help='override: stick input takes over until --release_s without input; residual: added to the policy')
