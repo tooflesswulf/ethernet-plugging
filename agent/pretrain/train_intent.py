@@ -375,6 +375,17 @@ def train(a):
     tr_frames = np.concatenate([np.arange(s, s + n) for s, n in
                                 zip(np.r_[0, np.cumsum(train_ds.lengths)][train_eps], train_ds.lengths[train_eps])])
     policy.set_norm_stats(train_ds.obs[tr_frames].min(0), train_ds.obs[tr_frames].max(0))
+    if a.init_ckpt:
+        # fine-tune: the checkpoint's weights and the normalization they were trained against
+        ck = torch.load(a.init_ckpt, map_location=device, weights_only=False)
+        diff = {k: (v, policy.config.get(k)) for k, v in ck['config'].items()
+                if k not in ('pretrained',) and policy.config.get(k) != v}
+        assert not diff, f'{a.init_ckpt} config differs from this run (ckpt, run): {diff}'
+        policy.load_state_dict(ck['model_state_dict'])
+        lo, hi = policy.state_min.cpu().numpy(), policy.state_max.cpu().numpy()
+        obs = train_ds.obs[tr_frames].astype(np.float32)
+        print(f'Fine-tuning from {a.init_ckpt}: {((obs < lo) | (obs > hi)).any(1).mean():.2%} of training frames '
+              f'fall outside its normalization range')
 
     counts = np.bincount(train_ds.labels[tr_frames], minlength=len(label_names)).astype(float)
     class_w = None
@@ -436,7 +447,7 @@ def train(a):
     print(f'best {sel_key} {best:.3f}; final {json.dumps({k: round(v, 3) for k, v in metrics.items()})}')
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description='Intent policy training (one phase)')
     p.add_argument('--phase', required=True, choices=['pickup', 'insert'])
     p.add_argument('--data_dir', required=True, help='phase dataset with intent fields (split_dataset.py --intents)')
@@ -463,6 +474,8 @@ def parse_args():
                    help="DiffusionPolicy checkpoint whose ResNet initializes this one (implies unnormalized images, "
                         "overrides --pretrained)")
     p.add_argument('--freeze_encoder', action='store_true', help='with --init_encoder: keep the ResNet fixed')
+    p.add_argument('--init_ckpt', default=None,
+                   help='IntentPolicy checkpoint to fine-tune (same architecture and labels); keeps its normalization')
     p.add_argument('--class_weight', default='none', choices=['none', 'sqrt'],
                    help='cross-entropy class weights: none, or 1 / sqrt(train frames)')
     p.add_argument('--loss', default='flat', choices=['flat', 'hier', 'soft', 'soft_frame'],
@@ -496,7 +509,7 @@ def parse_args():
     p.add_argument('--use_wandb', action='store_true')
     p.add_argument('--log_interval', type=int, default=10)
     p.add_argument('--save_interval', type=int, default=20)
-    a = p.parse_args()
+    a = p.parse_args(argv)
     a.name = a.name or f'intent-{a.phase}'
     return a
 

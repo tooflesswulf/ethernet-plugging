@@ -222,7 +222,8 @@ class EvalSplits(EvalRealtimeChunking):
             self.phase_log[-1].update(t_end=time.time() - self.env.t0, end='aborted')
         success = any(p['phase'] == 'insert' and p.get('end') == 'network' for p in self.phase_log)
         print(f'\nPhases: ' + ' -> '.join(f"{p['phase']} ({p.get('end')})" for p in self.phase_log))
-        print(f'Plugged in: {"yes" if success else "no"}')
+        if not hasattr(self, 'gate_events'):      # eval_seated.py's gate: the network comes up in its push, and it says
+            print(f'Plugged in: {"yes" if success else "no"}')
         if self.env.dataset_path is None:
             return success
         with open(self.env.epi_path / 'phases.json', 'w') as f:

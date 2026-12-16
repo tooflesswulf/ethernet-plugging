@@ -22,6 +22,9 @@ Everything else is eval_seated.py's (its flags apply): Cross claims seated / con
 DpadUp gives up, Square aborts. Triangle does nothing (the policy sets the modes). Combine with
 --weight_decay 1000 --taper 0 to act on the latest chunk only.
 
+The insert model: --insert_ckpt, else <log_dir>/model/current.pth (agent/pretrain/train_dagger.py points it at
+the latest DAgger round) if it exists, else BASE_CKPT.
+
 Logged, besides eval_seated.py's files: intents.npz gets per control step 'human' (the operator had control, or
 was correcting) and 'stick' (the flipped 6-DoF deflection, as interface.update_*_mode take it); dagger.npz holds
 them for insert alone, with t_raw on the rawdata.h5 clock, the mode (override / residual) and the policy's label
@@ -32,7 +35,10 @@ from agent.eval.eval_seated import SeatedIntents, make_parser, build
 from robot.env import URPose, GRIP_CLOSED
 import numpy as np
 import os
+import pathlib
 import time
+
+BASE_CKPT = '../ckpts/intent-seated-kernel-h1/ckpt_best.pth'
 
 
 class DaggerIntents(SeatedIntents):
@@ -130,11 +136,11 @@ class DaggerIntents(SeatedIntents):
 def main():
     p = make_parser('Insert DAgger on an intent classifier: seated-gated evaluation + joystick override / residual.')
     for act in p._actions:
-        if act.dest == 'executor':
+        if act.dest in ('executor', 'insert_ckpt'):
             act.required = False
     p.set_defaults(
         executor='intent',
-        insert_ckpt='../ckpts/intent-seated-kernel-h1/ckpt_best.pth',
+        insert_ckpt=None,               # <log_dir>/model/current.pth, else BASE_CKPT
         log_dir='../dataset/dagger-intents/kernel-h1'
     )
     d = p.add_argument_group('dagger')
@@ -149,6 +155,10 @@ def main():
         p.error('dagger_intents.py runs the intent executor (--executor intent)')
     if a.log_dir is not None:
         os.makedirs(a.log_dir, exist_ok=True)
+    if a.insert_ckpt is None:
+        cur = pathlib.Path(a.log_dir or '.') / 'model' / 'current.pth'
+        a.insert_ckpt = str(cur.resolve()) if cur.exists() else BASE_CKPT
+    print(f'insert model: {a.insert_ckpt}')
     build(a, intent_cls=DaggerIntents, dagger=a.dagger, deadzone=a.deadzone, release_s=a.release_s,
           claims_while_human=a.claims_while_human).run()
 
