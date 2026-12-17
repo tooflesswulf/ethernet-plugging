@@ -4,6 +4,9 @@ agent/eval/dagger_intents.py --dagger override, offline (train_dagger.py does th
 
     python agent/pretrain/train_dagger_intents.py --bundle ../data/dagger-bundle-kernel-h1 \\
         --dagger ../data/dagger-intents/kernel-h1 --name intent-seated-kernel-h1-dag1
+    # a full-insert classifier (insert ends on the network) from a bundle of one, e.g. on the seated vocabulary
+    python agent/pretrain/train_dagger_intents.py --bundle ../data/dagger-bundle-v2v3-full-kernel \\
+        --dagger ../data/dagger-intents/kernel-h1 --end network --name intent-dag-full-kernel
 
 The bundle (scripts/export_dagger_bundle.py) gives the demos, the base run's training arguments and the labeller;
 see agent/pretrain/dagger_data.py for the episode records (written into each episode as dagger_record/), the
@@ -31,6 +34,8 @@ def main():
     ap.add_argument('--repeat', type=int, default=3, help='extra copies of each training record')
     ap.add_argument('--hold_every', type=int, default=5, help='every n-th record is held out')
     ap.add_argument('--seated_steps', type=int, default=16)
+    ap.add_argument('--end', choices=['seat', 'network'], default='seat',
+                    help="where a DAgger episode's window ends: the seat (seated classifiers) or the network (full insert)")
     ap.add_argument('--init_ckpt', default=None, help='fine-tune this checkpoint instead of training from scratch')
     ap.add_argument('--epochs', type=int, default=None, help="default: the base run's")
     ap.add_argument('--build_only', action='store_true')
@@ -40,7 +45,7 @@ def main():
     records = []
     for d in a.dagger:
         for ep in sorted(p for p in pathlib.Path(d).iterdir() if p.name.startswith('episode')):
-            r = dagger_data.make_record(ep, bundle, a.seated_steps)
+            r = dagger_data.make_record(ep, bundle, a.seated_steps, end=a.end)
             if r is not None:
                 records.append(r)
     assert records, 'no DAgger records'

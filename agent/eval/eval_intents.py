@@ -78,6 +78,7 @@ POLICY_PHASES = ('pickup', 'insert')
 SETPOINT_DELTA_N = 1.8
 MODES = ('free', 'zforce', 'stiff-z')                 # the order insert goes through
 INTENT_MODE = {'descend': 'zforce', 'slide': 'zforce', 'press': 'zforce', 'wiggle': 'zforce',
+               'seated': 'zforce',          # scripts/seated_vocab.py: slide's commands after the seat
                'push_in': 'stiff-z', 'back_off': 'stiff-z'}
 
 

@@ -21,6 +21,11 @@ the claim are done. So the seat is where TCP z reached the height of the confirm
 stayed there until the claim; frames
 where the operator had control get the taps labeller's label and kernel targets from the executed command, frames
 where the policy drove get 'scripted' (no label loss) but keep their done label.
+end='network' (for full-insert classifiers, whose done is the network coming up) runs the window on to the network:
+through the confirm wait and eval_seated's scripted push, both 'scripted' (the operator does not steer after the
+claim), into <episode>/dagger_record_network/. With a bundle whose vocabulary has scripts/seated_vocab.py's seated[..]
+labels, operator frames from the seat on are relabelled as seated_vocab does to the demos, and get the kernel
+targets of the 'seated' mode.
 """
 import importlib.util
 import json
@@ -35,12 +40,14 @@ from PIL import Image
 
 from agent.dataset.sequence import IMAGE_SIZE
 from agent.utils.robot_utils import INSERT_MARGIN_S
+from scripts.seated_vocab import has_seated, seated_label
 
 FIELDS = ['pose', 'force', 'gripper_width', 'gripper_force', 'target_pose', 'stiffness', 'damping', 'mass']
 LABEL_FIELDS = ['intent_label', 'intent', 'contact']
 GRIP_META = ['grip_width_mm', 'grip_force_n', 'grip_speed_mmps', 'grip_pullback_mm']
 GRIP_STATS = [10., 40., 50., 10.]       # eval_intents' teleop gripper settings (teleoperation.py)
 RECORD_VERSION = 2              # 2: the window ends at the seat (z), not at the claim
+RECORD_DIRS = {'seat': 'dagger_record', 'network': 'dagger_record_network'}     # make_record's end -> record dir
 SEAT_TOL_MM = 0.5               # the seat: where z comes within this of the confirmed height, to stay until the claim
 
 
@@ -123,7 +130,7 @@ class Bundle:
 
 
 # ============================================================ episode records
-def episode_status(ep):
+def episode_status(ep, end='seat'):
     """None if the episode can be recorded, else why not."""
     ep = pathlib.Path(ep)
     if not all((ep / f).exists() for f in ('rawdata.h5', 'phases.json', 'dagger.npz')):
@@ -131,6 +138,8 @@ def episode_status(ep):
     j = json.load(open(ep / 'phases.json'))
     if not any(g.get('answer') == 'seated' for g in j.get('gate', [])):
         return 'no accepted seated claim'
+    if end == 'network' and not any(p.get('end') == 'network' for p in j['phases']):
+        return 'the network never came up'
     return None
 
 
@@ -148,7 +157,7 @@ def kernel_rows(x, lab, mode, bundle):
             continue
         X = X_all[[use_all.index(u) for u in use]]
         xs = x[rows].copy()
-        if mname == 'zforce':
+        if mname in ('zforce', 'seated'):
             xs[:, 2] = 0.
         groups = {}
         for j, k in enumerate(tuple(np.round(r, 6)) for r in X):
@@ -164,16 +173,20 @@ def kernel_rows(x, lab, mode, bundle):
     return post
 
 
-def make_record(ep, bundle, seated_steps=16, force=False):
-    """<ep>/dagger_record/ (module docstring); returns its directory, or None with the reason printed."""
+def make_record(ep, bundle, seated_steps=16, force=False, end='seat'):
+    """<ep>/dagger_record/ (end 'seat') or <ep>/dagger_record_network/ (module docstring); returns its directory, or
+    None with the reason printed."""
     from scripts.rawdata_to_dataset import proc_h5
     ep = pathlib.Path(ep)
-    out = ep / 'dagger_record'
+    out = ep / RECORD_DIRS[end]
     if (out / 'record.npz').exists() and not force:
         z = np.load(out / 'record.npz')
-        if int(z['version']) == RECORD_VERSION and int(z['seated_steps']) == seated_steps:
+        # records hold label indices: reuse one only with the same label list (version 2 seat records predate it)
+        same_names = (list(z['label_names']) == bundle.names if 'label_names' in z
+                      else end == 'seat' and not has_seated(bundle.names))
+        if int(z['version']) == RECORD_VERSION and int(z['seated_steps']) == seated_steps and same_names:
             return out
-    why = episode_status(ep)
+    why = episode_status(ep, end)
     if why:
         print(f'  {ep.name}: not recorded ({why})')
         return None
@@ -191,15 +204,26 @@ def make_record(ep, bundle, seated_steps=16, force=False):
     while k > 0 and tf[k - 1] >= t0 and abs(z[k - 1] - z_seat) < SEAT_TOL_MM:
         k -= 1
     t_seat = tf[k]
-    idx = np.where((tf >= t0) & (tf < t_seat + seated_steps / fr))[0]
+    if end == 'network':
+        t_end = next(p['t_end'] for p in j['phases'] if p.get('end') == 'network')
+    else:
+        t_end = t_seat + seated_steps / fr
+    idx = np.where((tf >= t0) & (tf < t_end))[0]
     t = tf[idx]
     i = np.clip(np.searchsorted(d['t_raw'], t, side='right') - 1, 0, len(d['t_raw']) - 1)
     human = d['human'][i] & (t >= d['t_raw'][0])
+    if end == 'network':
+        human &= t < t_claim            # dagger.npz ends at the claim; after it the gate and the scripted push run
     sig = lib.load_signals(str(ep / 'rawdata.h5'))
     df = lib.label_intents(sig)
     tl = df['t'].to_numpy()
     k = np.clip(np.searchsorted(tl, t - sig['T0'], side='right') - 1, 0, len(df) - 1)
-    lab_name = np.where(human, df['label'].to_numpy()[k], 'scripted')
+    lab_name = np.where(human, df['label'].to_numpy()[k], 'scripted').astype(object)
+    mode = df['mode'].to_numpy()[k].astype(object)
+    if has_seated(bundle.names):
+        after = t >= t_seat
+        lab_name[human & after] = [seated_label(x) for x in lab_name[human & after]]
+        mode[after & (mode == 'zforce')] = 'seated'
     unknown = set(lab_name) - set(bundle.names)
     assert not unknown, f'{ep}: labels outside the dataset vocabulary: {unknown}'
     lab = np.array([bundle.names.index(x) for x in lab_name])
@@ -211,19 +235,20 @@ def make_record(ep, bundle, seated_steps=16, force=False):
         if sel.sum() >= 3:
             x[r] = np.median(U[sel], 0)
     x[:, 3:] *= bundle.km['w_scale']
-    soft = kernel_rows(x, lab, df['mode'].to_numpy()[k], bundle)
+    soft = kernel_rows(x, lab, mode, bundle)
     out.mkdir(exist_ok=True)
     for n, r in enumerate(idx):
         Image.fromarray(resize(data.images[r])).save(out / f'{n:05d}.png')
-    np.savez(out / 'record.npz', version=RECORD_VERSION, seated_steps=seated_steps, t=t, human=human, soft=soft,
+    np.savez(out / 'record.npz', version=RECORD_VERSION, seated_steps=seated_steps, end=end, label_names=bundle.names,
+             t=t, human=human, soft=soft,
              intent_label=lab, intent=np.array([bundle.intent_names.index(x.split('[')[0]) for x in lab_name]),
              contact=df['contact'].to_numpy()[k].astype(bool) & human,
              pose=np.asarray(data.poses)[idx], force=np.asarray(data.forces)[idx],
              gripper_width=np.asarray(data.gripper_widths)[idx], gripper_force=np.asarray(data.gripper_forces)[idx],
              target_pose=data.target_poses[idx], stiffness=data.stiffness[idx], damping=data.damping[idx],
              mass=data.mass[idx], id=int(ep.name.removeprefix('episode')), t_start=t0, t_seat=t_seat, t_claim=t_claim,
-             t_end=t_seat + seated_steps / fr, source=f'dagger:{ep.parent.parent.name}/{ep.parent.name}')
-    print(f'  {ep.name}: recorded {len(idx)} frames, operator {human.sum()} ({human.mean():.0%}); '
+             t_end=t_end, source=f'dagger:{ep.parent.parent.name}/{ep.parent.name}')
+    print(f'  {ep.name}: recorded {len(idx)} frames to the {end}, operator {human.sum()} ({human.mean():.0%}); '
           f'seated {t_claim - t_seat:.2f} s before the claim')
     return out
 
